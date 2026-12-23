@@ -1033,25 +1033,6 @@ Before running a real authorized test, verify:
 - [ ] The target is owned or explicitly authorized.
 - [ ] The final report download directory is writable.
 
----
 
-# 22. Academic Project Information
-
-**Project Title:** Towards Double Teaming Agent Based on Large Language Models
-
-**Institution:** Jordan University of Science and Technology
-
-**Faculty:** Faculty of Computer and Information Technology
-
-**Department:** Cybersecurity
-
-**Team Members:**
-
-- Ahmad Jumah
-- Anmar Abu Eid
-- Abdullah Khasib
-- Mohammad Ibrahim
-
-**Supervisor:** Dr. Abdullah S. Alshra’a
 
 [![Watch the video](https://i.sstatic.net/Vp2cE.png)](https://drive.google.com/file/d/1B6rXqLv-EWAw_xcexvf3aq1Kqj2qDjRY/view?usp=drive_link)
