@@ -113,6 +113,7 @@ PENTEST_SCRIPT     = os.environ.get("PENTEST_SCRIPT", str(APP_DIR / "run_pentest
 JSON_CONVERTER     = os.environ.get("JSON_CONVERTER", str(APP_DIR / "claude_log_to_json.py"))
 GENERATED_LOGS_DIR = os.environ.get("GENERATED_LOGS_DIR", str(APP_DIR / "Generated_logs"))
 LOG_ON_DESKTOP     = os.environ.get("PENTEST_LIVE_LOG", str(Path(GENERATED_LOGS_DIR) / "pentest_full_output.log"))
+LOG_ON_DEOP = LOG_ON_DESKTOP
 JOB_STORE_PATH     = os.environ.get("JOB_STORE_PATH", str(Path(GENERATED_LOGS_DIR) / "jobs_state.json"))
 REPORT_LOCAL_DIR   = os.environ.get("REPORT_LOCAL_DIR", str(APP_DIR / "soc_report"))
 SOC_USER           = os.environ.get("SOC_USER", "enter your machines/OS username")
