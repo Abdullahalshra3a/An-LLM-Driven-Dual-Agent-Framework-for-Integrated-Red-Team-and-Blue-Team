@@ -15,9 +15,21 @@ PROMPT_PATH = BASE / "llm" / "prompts" / "soc_system_prompt.txt"
 INTAKE_DIR = BASE / "logs" / "intake"
 
 DEEPSEEK_API_KEY = os.getenv("DEEPSEEK_API_KEY")
-DEEPSEEK_BASE_URL = os.getenv("DEEPSEEK_BASE_URL", "https://api.sandbase.ai/v1")
 
-# model is configurable via .env (DEEPSEEK_MODEL)
+# This calls DeepSeek's "DeepSeek V4.1 Flash" model. The defaults below go
+# through SandBase (an aggregator, using its own OpenRouter-style model
+# slug) - that is how this project's official results were produced, and
+# needs no account with DeepSeek itself.
+#
+# To call DeepSeek's own official API directly instead (an account at
+# platform.deepseek.com, no aggregator involved) - same underlying model -
+# set these two in .env (BASE_URL and MODEL both confirmed against
+# DeepSeek's own docs, api-docs.deepseek.com):
+#   DEEPSEEK_BASE_URL=https://api.deepseek.com
+#   DEEPSEEK_MODEL=deepseek-flash
+# DeepSeek's API itself never uses the "deepseek/...:free" slug below -
+# that string is SandBase/OpenRouter-specific, not a real DeepSeek model id.
+DEEPSEEK_BASE_URL = os.getenv("DEEPSEEK_BASE_URL", "https://api.sandbase.ai/v1")
 FORCED_MODEL = os.getenv("DEEPSEEK_MODEL", "deepseek/deepseek-v4.1-flash:free")
 
 if not DEEPSEEK_API_KEY:

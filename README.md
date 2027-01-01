@@ -25,9 +25,11 @@ Two LLM agents sharing one evidence pipeline:
 |---|---|---|
 | **Red Team** | Runs PentestGPT in Docker against a target → raw log | `claude-sonnet-5-6` |
 | **Converter** | Turns the raw log into structured JSON | `claude-haiku-4-5-20251001` |
-| **Blue Team / SOC** | Analyzes the JSON → DOCX security report | `deepseek/deepseek-v4.1-flash:free` (via SandBase) |
+| **Blue Team / SOC** | Analyzes the JSON → DOCX security report | DeepSeek V4.1 Flash |
 
 Keep these three separate in anything you write about this project — they are never the same model.
+
+**On "DeepSeek V4.1 Flash":** this project's official results call it as `deepseek/deepseek-v4.1-flash:free` through SandBase (an aggregator, using its own OpenRouter-style model slug) — no DeepSeek account needed. The same model is also reachable directly through DeepSeek's own official API (an account at platform.deepseek.com, no aggregator), where DeepSeek itself calls it `deepseek-flash` — see the `.env` block below for both sets of values.
 
 ---
 
@@ -179,9 +181,17 @@ cd An-LLM-Driven-Dual-Agent-Framework-for-Integrated-Red-Team-and-Blue-Team
 cd "Soc Side" && python3 -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt
 cat > .env <<'EOF'
+# Default: DeepSeek V4.1 Flash via SandBase - what the official results used.
 DEEPSEEK_API_KEY=your_sandbase_key
 DEEPSEEK_BASE_URL=https://api.sandbase.ai/v1
 DEEPSEEK_MODEL=deepseek/deepseek-v4.1-flash:free
+
+# Alternative: same model, via DeepSeek's own official API directly
+# (an account at platform.deepseek.com, no aggregator involved) - comment
+# the three lines above out and uncomment these instead:
+#DEEPSEEK_API_KEY=your_own_deepseek_key
+#DEEPSEEK_BASE_URL=https://api.deepseek.com
+#DEEPSEEK_MODEL=deepseek-flash
 EOF
 cd ..
 
