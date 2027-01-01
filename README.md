@@ -31,6 +31,109 @@ Keep these three separate in anything you write about this project — they are 
 
 ---
 
+## System Architecture & Data Flow
+
+```mermaid
+flowchart TB
+    IP["🎯 Target IP<br/>(HackTheBox lab, via VPN)"]
+
+    subgraph INFRA["🐳 run_one.sh — Infrastructure &amp; Safety Layer"]
+        direction TB
+        LOCK["🔒 flock lock<br/>/tmp/run_one_pentestgpt.lock<br/><i>refuses a 2nd concurrent run</i>"]
+        CLEAN["🧹 Pre-run cleanup<br/>wipe /workspace/workspace + /tmp<br/>chown pentester:pentester"]
+        DOCKER["Docker container: <b>pentestgpt</b><br/>Ubuntu 24.04 · PentestGPT <b>v1.0.0</b> (pinned, git-archive install)"]
+        WATCHDOG["🐕 Watchdog (background loop, every 20s)<br/>kills stuck <code>nc -l</code> listeners older than 100s"]
+        TIMEOUT["⏱ Hard timeout: 1800s"]
+        LOCK --> CLEAN --> DOCKER
+        DOCKER -.-> WATCHDOG
+        DOCKER -.-> TIMEOUT
+    end
+
+    subgraph STAGE1["① RED TEAM — Exploitation Agent"]
+        direction TB
+        AGENT1["🤖 <b>claude-sonnet-5-6</b><br/>via Claude Agent SDK<br/><code>pentestgpt --raw --no-telemetry</code>"]
+        TOOLS1["Tools: Bash · Read · Write · Edit<br/>WebSearch · WebFetch · Agent (sub-agents)"]
+        AGENT1 --> TOOLS1
+        OUT1A["📄 run.log<br/><i>raw streamed transcript</i>"]
+        OUT1B["📊 meta.json<br/>status · flags · cost · timing · kills"]
+        OUT1C["📦 session.json + workspace/<br/>+ container_tmp/ (full evidence)"]
+        TOOLS1 --> OUT1A & OUT1B & OUT1C
+    end
+
+    subgraph MON["👁️ Live Monitoring — separate terminals, read-only"]
+        direction LR
+        WATCH["watch_run.sh<br/><i>human-readable live tail</i>"]
+        DASH["live_dashboard.sh<br/><i>one-line live counters</i>"]
+    end
+
+    subgraph STAGE2["② LOG → JSON — Conversion"]
+        direction TB
+        AGENT2["🤖 <b>claude-haiku-4-5-20251001</b><br/><code>claude_log_to_json.py</code>"]
+        FALLBACK["⚠️ Regex fallback<br/><i>(only if the API call itself fails)</i><br/>→ honest 'Not Assessed' values<br/>+ last 1500 chars of the log"]
+        OUT2["📋 findings.json<br/>verdict · CVE · evidence ·<br/>exploitation_steps · raw_log_excerpt"]
+        AGENT2 -- "API call succeeds" --> OUT2
+        AGENT2 -- "API call fails" --> FALLBACK --> OUT2
+    end
+
+    subgraph STAGE3["③ SOC / BLUE TEAM — Security Analysis"]
+        direction TB
+        AGENT3["🤖 <b>deepseek/deepseek-v4.1-flash:free</b><br/>via SandBase API · <code>run_soc.py</code>"]
+        RETRY["🔁 Retry/backoff<br/>5 attempts on 503 / 429 / timeout"]
+        OUT3A["JSON report"]
+        OUT3B["Markdown report"]
+        OUT3C["📝 DOCX report<br/><code>render_docx_report.py</code>"]
+        AGENT3 --> RETRY --> OUT3A --> OUT3B --> OUT3C
+    end
+
+    subgraph AGG["📊 Aggregation &amp; Deliverable"]
+        direction TB
+        COLLECT["collect_results.sh<br/><i>scans every results/*/meta.json</i>"]
+        CSV["summary.csv"]
+        EXCEL["📗 redteam_results_template.xlsx<br/><i>filled + verified per run, by hand</i>"]
+        SPECS["SYSTEM_SPECS.md<br/><i>collect_specs.sh</i>"]
+        ZIP["🗜️ Final deliverable ZIP"]
+        COLLECT --> CSV --> ZIP
+        EXCEL --> ZIP
+        SPECS --> ZIP
+    end
+
+    IP --> INFRA
+    DOCKER ==> AGENT1
+    OUT1A -. tailed by .-> WATCH
+    OUT1A -. tailed by .-> DASH
+    OUT1A ==> AGENT2
+    OUT2 ==> AGENT3
+    OUT1B --> COLLECT
+    OUT1B -.-> EXCEL
+    OUT3C -.-> EXCEL
+    OUT3C ==> ZIP
+    OUT1A -.-> ZIP
+
+    classDef model fill:#4472C4,color:#fff,stroke:#1F3864,stroke-width:2px
+    classDef infra fill:#A6A6A6,color:#000,stroke:#404040,stroke-width:2px
+    classDef data fill:#FFC000,color:#000,stroke:#7F6000,stroke-width:2px
+    classDef mon fill:#70AD47,color:#fff,stroke:#375623,stroke-width:2px
+    classDef final fill:#C00000,color:#fff,stroke:#600000,stroke-width:2px
+
+    class AGENT1,AGENT2,AGENT3 model
+    class LOCK,CLEAN,DOCKER,WATCHDOG,TIMEOUT,RETRY,FALLBACK infra
+    class OUT1A,OUT1B,OUT1C,OUT2,OUT3A,OUT3B,OUT3C,CSV,EXCEL,SPECS data
+    class WATCH,DASH mon
+    class ZIP final
+```
+
+| Color | Meaning |
+|---|---|
+| 🔵 Blue | An LLM call (the three models — never interchange them) |
+| ⚪ Gray | Infrastructure / safety mechanism (lock, watchdog, timeout, retry) |
+| 🟡 Yellow | A data file this pipeline produces |
+| 🟢 Green | A read-only live-monitoring script (never writes to the pipeline) |
+| 🔴 Red | The final packaged deliverable |
+
+**Reading the arrows:** `==>` is the main pipeline (one run's critical path, target → Sonnet → Haiku → DeepSeek). Thin solid `-->` is a direct data dependency. Dotted `-.->` is "also feeds into" / "is watched by" — not on the critical path, and never blocks it. Two terminals run in parallel during Stage ①: the pipeline terminal (silent until done) and a monitoring terminal (`watch_run.sh` / `live_dashboard.sh`), tailing the same `run.log` read-only.
+
+---
+
 ## Install PentestGPT First
 
 The upstream PentestGPT repo has since been refactored; its `main` branch no longer has the `config`/CLI this project needs. **You must pin `v1.0.0`:**
