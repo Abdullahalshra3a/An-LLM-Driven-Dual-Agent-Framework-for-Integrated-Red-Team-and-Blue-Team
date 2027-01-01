@@ -11,6 +11,7 @@ Soc Side/samples/processed/
 Soc Side/samples/failed/
 Generated_logs/
 App/vpn/
+App/soc_report/
 
 results/
 runs/
