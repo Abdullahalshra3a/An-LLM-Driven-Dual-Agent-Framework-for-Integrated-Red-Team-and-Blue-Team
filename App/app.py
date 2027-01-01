@@ -116,11 +116,18 @@ LOG_ON_DESKTOP     = os.environ.get("PENTEST_LIVE_LOG", str(Path(GENERATED_LOGS_
 LOG_ON_DEOP = LOG_ON_DESKTOP
 JOB_STORE_PATH     = os.environ.get("JOB_STORE_PATH", str(Path(GENERATED_LOGS_DIR) / "jobs_state.json"))
 REPORT_LOCAL_DIR   = os.environ.get("REPORT_LOCAL_DIR", str(APP_DIR / "soc_report"))
-SOC_USER           = os.environ.get("SOC_USER", "enter your machines/OS username")
-SOC_HOST           = os.environ.get("SOC_HOST", "your Tailscale/any secure VPN IP")
-SOC_SAMPLES_DIR    = os.environ.get("SOC_SAMPLES_DIR", "Replace this with your samples directory")
-SOC_REPORTS_DIR    = os.environ.get("SOC_REPORTS_DIR", "Replace this with your generated documents directory")
-SOC_RUN_SCRIPT     = os.environ.get("SOC_RUN_SCRIPT", "Replace this with your the path for your downloaded run_soc.py path")
+_SOC_USER_PLACEHOLDER        = "enter your machines/OS username"
+_SOC_HOST_PLACEHOLDER        = "your Tailscale/any secure VPN IP"
+_SOC_SAMPLES_DIR_PLACEHOLDER = "Replace this with your samples directory"
+_SOC_REPORTS_DIR_PLACEHOLDER = "Replace this with your generated documents directory"
+_SOC_RUN_SCRIPT_PLACEHOLDER  = "Replace this with your run_soc.py path on the SOC machine"
+
+SOC_USER           = os.environ.get("SOC_USER", _SOC_USER_PLACEHOLDER)
+SOC_HOST           = os.environ.get("SOC_HOST", _SOC_HOST_PLACEHOLDER)
+SOC_SAMPLES_DIR    = os.environ.get("SOC_SAMPLES_DIR", _SOC_SAMPLES_DIR_PLACEHOLDER)
+SOC_REPORTS_DIR    = os.environ.get("SOC_REPORTS_DIR", _SOC_REPORTS_DIR_PLACEHOLDER)
+SOC_RUN_SCRIPT     = os.environ.get("SOC_RUN_SCRIPT", _SOC_RUN_SCRIPT_PLACEHOLDER)
+SOC_PREFLIGHT_SSH_TIMEOUT = int(os.environ.get("SOC_PREFLIGHT_SSH_TIMEOUT", "8"))
 MAX_RETRIES        = int(os.environ.get("MAX_RETRIES", "3"))
 RETRY_DELAY        = int(os.environ.get("RETRY_DELAY", "5"))
 
@@ -473,6 +480,52 @@ def _which(name):
     return shutil.which(name) is not None
 
 
+_SOC_PLACEHOLDERS = {
+    "SOC_USER": _SOC_USER_PLACEHOLDER,
+    "SOC_HOST": _SOC_HOST_PLACEHOLDER,
+    "SOC_SAMPLES_DIR": _SOC_SAMPLES_DIR_PLACEHOLDER,
+    "SOC_REPORTS_DIR": _SOC_REPORTS_DIR_PLACEHOLDER,
+    "SOC_RUN_SCRIPT": _SOC_RUN_SCRIPT_PLACEHOLDER,
+}
+
+
+def _unconfigured_soc_settings():
+    """Names of SOC_* settings still holding their placeholder default."""
+    current = {
+        "SOC_USER": SOC_USER, "SOC_HOST": SOC_HOST,
+        "SOC_SAMPLES_DIR": SOC_SAMPLES_DIR, "SOC_REPORTS_DIR": SOC_REPORTS_DIR,
+        "SOC_RUN_SCRIPT": SOC_RUN_SCRIPT,
+    }
+    return [name for name, value in current.items() if value == _SOC_PLACEHOLDERS[name]]
+
+
+def _check_soc_remote_ready():
+    """SSH into the SOC machine and import the real DeepSeek client module there.
+
+    Reuses run_soc.py's own import (instead of guessing at .env file locations),
+    so an unreachable SOC host or a missing DEEPSEEK_API_KEY is caught here -
+    before a full PentestGPT run - rather than ~40 minutes later at STEP 5.
+    """
+    soc_script_dir = _shell_quote(str(Path(SOC_RUN_SCRIPT).parent))
+    remote_check = f"cd {soc_script_dir} && python3 -c \"import llm.clients.deepseek_r1_client\""
+    try:
+        result = subprocess.run(
+            ["ssh", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=no",
+             "-o", f"ConnectTimeout={SOC_PREFLIGHT_SSH_TIMEOUT}",
+             f"{SOC_USER}@{SOC_HOST}", remote_check],
+            capture_output=True, text=True, timeout=SOC_PREFLIGHT_SSH_TIMEOUT + 5,
+        )
+    except subprocess.TimeoutExpired:
+        return f"Could not reach SOC machine ({SOC_USER}@{SOC_HOST}) within {SOC_PREFLIGHT_SSH_TIMEOUT}s."
+    except Exception as exc:
+        return f"SOC machine check failed to run: {exc}"
+    if result.returncode != 0:
+        lines = [ln for ln in (result.stderr or result.stdout or "").splitlines() if ln.strip()]
+        detail = lines[-1] if lines else f"exit code {result.returncode}"
+        return f"SOC machine not ready ({SOC_USER}@{SOC_HOST}): {detail}"
+    return None
+
+
 def preflight_checks():
     if SKIP_PREFLIGHT:
         return []
@@ -491,6 +544,19 @@ def preflight_checks():
     for binary in ("bash", "docker", "python3", "rsync", "ssh"):
         if not _which(binary):
             problems.append(f"Required command not found on PATH: {binary}")
+
+    unconfigured = _unconfigured_soc_settings()
+    if unconfigured:
+        problems.append(
+            "SOC machine settings are still placeholder values, not configured: "
+            + ", ".join(unconfigured)
+            + ". Set them as environment variables before starting an assessment."
+        )
+    else:
+        soc_problem = _check_soc_remote_ready()
+        if soc_problem:
+            problems.append(soc_problem)
+
     return problems
 
 
@@ -1966,6 +2032,19 @@ def api_health():
             "report_dir":     REPORT_LOCAL_DIR,
             "soc":            f"{SOC_USER}@{SOC_HOST}",
         },
+        "timeouts": {
+            "pentest_duration_minutes": PENTEST_DURATION_MINUTES,
+            "pentest_timeout_s":        PENTEST_TIMEOUT,
+            "pentest_min_runtime_s":    PENTEST_MIN_RUNTIME,
+            "pentest_idle_timeout_s":   PENTEST_IDLE_TIMEOUT,
+            "docker_timeout_s":         DOCKER_TIMEOUT,
+            "soc_timeout_s":            SOC_TIMEOUT,
+            "transfer_timeout_s":       TRANSFER_TIMEOUT,
+            "json_timeout_s":           JSON_TIMEOUT,
+            "soc_preflight_ssh_timeout_s": SOC_PREFLIGHT_SSH_TIMEOUT,
+            "max_retries":              MAX_RETRIES,
+            "retry_delay_s":            RETRY_DELAY,
+        },
     })
 
 
@@ -1982,6 +2061,8 @@ if __name__ == "__main__":
     print(f"{C.BOLD}{C.BYELLOW}Pentest Duration:{C.RESET} {PENTEST_DURATION_MINUTES} minute(s)  "
           f"({C.DIM}edit PENTEST_DURATION_MINUTES in source to change{C.RESET})")
     print(f"  Timeout    : {PENTEST_TIMEOUT}s  |  Min runtime: {PENTEST_MIN_RUNTIME}s  |  Idle grace: {PENTEST_IDLE_TIMEOUT}s")
+    print(f"  Other stage timeouts: docker={DOCKER_TIMEOUT}s  soc={SOC_TIMEOUT}s  "
+          f"transfer={TRANSFER_TIMEOUT}s  json={JSON_TIMEOUT}s  |  retries={MAX_RETRIES} (delay {RETRY_DELAY}s)")
     print("")
     print("Using:")
     print(f"  Pentest script : {PENTEST_SCRIPT}")
@@ -1989,6 +2070,8 @@ if __name__ == "__main__":
     print(f"  Logs folder    : {GENERATED_LOGS_DIR}")
     print(f"  Reports folder : {REPORT_LOCAL_DIR}")
     print(f"  SOC machine    : {SOC_USER}@{SOC_HOST}")
+    print(f"  Anthropic key  : {'set' if os.environ.get('ANTHROPIC_API_KEY', '').strip() else 'NOT SET'}")
+    print(f"  DeepSeek key   : checked automatically on the SOC machine before each run (SSH)")
     print("")
     print("Stages:")
     print("  1. Penetration Assessment")
