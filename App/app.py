@@ -149,7 +149,12 @@ RESULTS_ROOT       = os.environ.get("RESULTS_ROOT", str(REPO_ROOT / "results"))
 VPN_DIR            = os.environ.get("VPN_DIR", str(APP_DIR / "vpn"))
 VPN_CONFIG_PATH     = os.path.join(VPN_DIR, "htb.ovpn")
 OPENVPN_BIN         = os.environ.get("OPENVPN_BIN", "/usr/sbin/openvpn")
-VPN_PKILL_PATTERN   = f"{OPENVPN_BIN} --config {VPN_CONFIG_PATH} --script-security 0"
+# A single path, no spaces: sudoers needs no quoting gymnastics to match it
+# exactly (a multi-word quoted pattern here previously did NOT reliably match
+# the installed sudoers rule, silently leaving the real openvpn process
+# running - see the disconnect endpoint's own result check below, added for
+# exactly that reason).
+VPN_PKILL_PATTERN   = VPN_CONFIG_PATH
 MAX_VPN_CONFIG_BYTES = int(os.environ.get("MAX_VPN_CONFIG_BYTES", str(256 * 1024)))
 GENERATED_LOGS_DIR = os.environ.get("GENERATED_LOGS_DIR", str(APP_DIR / "Generated_logs"))
 JOB_STORE_PATH     = os.environ.get("JOB_STORE_PATH", str(Path(GENERATED_LOGS_DIR) / "jobs_state.json"))
@@ -3080,12 +3085,45 @@ def api_vpn_connect():
 
 @app.route("/api/vpn/disconnect", methods=["POST"])
 def api_vpn_disconnect():
-    _vpn_push_log(f"$ sudo -n /usr/bin/pkill -f '{VPN_PKILL_PATTERN}'")
+    """Actually verify the process is gone before reporting success. An
+    earlier version trusted pkill blindly and reported 'Disconnected' even
+    when sudo refused it (e.g. a sudoers rule that does not match) - openvpn
+    kept running for real while the UI claimed otherwise. Never repeat that."""
+    cmd = ["sudo", "-n", "/usr/bin/pkill", "-f", VPN_PKILL_PATTERN]
+    _vpn_push_log(f"$ {_cmd_text(cmd)}")
     try:
-        subprocess.run(["sudo", "-n", "/usr/bin/pkill", "-f", VPN_PKILL_PATTERN],
-                        capture_output=True, text=True, timeout=10)
+        result = subprocess.run(cmd, capture_output=True, text=True, timeout=10)
     except Exception as exc:
+        _vpn_set_state(status="error", message=f"Disconnect command failed to run: {exc}")
         return jsonify({"error": str(exc)}), 500
+
+    for line in ((result.stdout or "") + (result.stderr or "")).splitlines():
+        if line.strip():
+            _vpn_push_log(line)
+
+    # pkill: 0 = killed >=1 process, 1 = none matched (already stopped, fine).
+    # Anything else (e.g. sudo itself refusing) is a real failure to surface,
+    # never paper over.
+    if result.returncode not in (0, 1):
+        detail = ((result.stdout or "") + (result.stderr or "")).strip()[-200:] or "no output"
+        msg = (f"Disconnect failed (pkill exit {result.returncode}): {detail}. "
+               "The sudoers rule may not match this exact command - see the README's HTB VPN section.")
+        _vpn_set_state(status="error", message=msg)
+        return jsonify({"error": msg}), 500
+
+    # pkill's exit code alone doesn't prove the process has actually exited
+    # yet - confirm it (no sudo needed: any user can see that a PID exists).
+    for _ in range(10):
+        still_there = subprocess.run(["pgrep", "-f", VPN_PKILL_PATTERN],
+                                      capture_output=True, text=True).returncode == 0
+        if not still_there:
+            break
+        time.sleep(0.5)
+    else:
+        msg = "pkill ran but openvpn is still running after 5s - check it manually on the host."
+        _vpn_set_state(status="error", message=msg)
+        return jsonify({"error": msg}), 500
+
     snapshot = _vpn_set_state(status="disconnected", message="Disconnected.", tun_ip=None)
     return jsonify(snapshot), 200
 
