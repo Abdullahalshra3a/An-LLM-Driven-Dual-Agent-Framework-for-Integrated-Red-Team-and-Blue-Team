@@ -28,7 +28,7 @@ Pipeline flow:
   STEP 6 -> Flask serves DOCX / the full evidence bundle for download
 
 Install:
-  pip install flask flask-cors
+  pip install flask flask-cors python-dotenv requests
 
 Run:
   python3 app.py
@@ -36,6 +36,8 @@ Run:
 """
 
 import os
+import sys
+import ast
 import uuid
 import subprocess
 import threading
@@ -80,6 +82,16 @@ class C:
     BBLUE = "\033[94m"; BMAGENTA = "\033[95m"; BWHITE = "\033[97m"
     CYAN  = "\033[36m"; BG_RED = "\033[41m"
 
+# Strips the C.* codes above (and any ANSI color the tailed run.log content
+# itself carries) before anything reaches the browser - a <pre> element
+# shows them as literal garbage text, it does not interpret them.
+_ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+
+
+def _strip_ansi(text):
+    return _ANSI_RE.sub("", text)
+
+
 LOG_LOCK  = threading.Lock()
 JOBS_LOCK = threading.RLock()
 SSE_LOCK  = threading.Lock()
@@ -102,6 +114,8 @@ def log(job_id, level, msg, sub=False):
         "retry": f"{C.BOLD}{C.BYELLOW}[ RTY]{C.RESET}",
         "info":  f"{C.DIM}[INFO]{C.RESET}",
         "beat":  f"{C.DIM}{C.CYAN}[BEAT]{C.RESET}",
+        "tool":  f"{C.BOLD}{C.CYAN}[TOOL]{C.RESET}",
+        "flag":  f"{C.BOLD}{C.BGREEN}[FLAG]{C.RESET}",
     }
     prefix = PFX.get(level, PFX["info"])
     line = f"{C.DIM}{ts()}{C.RESET}  {prefix}  {C.DIM}[{short}]{C.RESET}  {indent}{msg}"
@@ -305,6 +319,7 @@ def _job_push_log(job_id, level, msg):
     instead of a second log-writing mechanism to keep in sync."""
     if not job_id:
         return
+    msg = _strip_ansi(msg)
     with JOB_LOG_LOCK:
         lines = job_log_lines.setdefault(job_id, [])
         lines.append({"level": level, "line": msg})
@@ -421,7 +436,11 @@ def _stage_heartbeat(job_id, stage, stop_event, end_pct, interval=10):
             snapshot = dict(job)
         _sse_push(job_id, snapshot)
         persist_jobs()
-        log(job_id, "beat", f"{stage} heartbeat -> progress={snapshot.get('progress')}%")
+        # No terminal line here on purpose: this heartbeat only nudges the
+        # progress bar by 1% while waiting and carries no real information -
+        # logging it every tick would just be noise (see _run_one_live_monitor
+        # for the version that DOES log, because it reports genuinely new
+        # flag/tool/kill counts).
 
 
 def launch_popup_terminal(title, tail_file):
@@ -666,6 +685,17 @@ def preflight_checks():
         problems.append(f"Pentest script not found: {PENTEST_SCRIPT}")
     if not os.path.isfile(JSON_CONVERTER):
         problems.append(f"JSON converter not found: {JSON_CONVERTER}")
+    else:
+        try:
+            import requests  # noqa: F401 - claude_log_to_json.py runs under
+            # this same interpreter (sys.executable); if THIS process can't
+            # import it, neither can the subprocess - catch it here instead
+            # of burning a full PentestGPT run before STEP 2 fails on it.
+        except ImportError:
+            problems.append(
+                "Python package 'requests' is not installed in this environment "
+                "(needed by claude_log_to_json.py). Run: pip install requests"
+            )
     if not os.environ.get("ANTHROPIC_API_KEY", "").strip():
         problems.append("ANTHROPIC_API_KEY environment variable is required for PentestGPT.")
     soc_mode = _effective_soc_mode()
@@ -775,11 +805,62 @@ def _live_log_counts(log_path):
     return flags, tools, cost
 
 
+def _format_run_log_line(raw_line):
+    """Turn one raw line of run_one.sh's run.log into a (level, text) pair
+    for the terminal - this is PentestGPT's own blow-by-blow narration
+    ([TOOL] commands, [INFO] reasoning, [FLAG] captures), already written
+    to that file; this only decides how to *display* it. Returns None for
+    a blank line."""
+    line = raw_line.rstrip("\n")
+    if not line.strip():
+        return None
+    m = re.match(r"^\[TOOL\]\s+(\w+):\s*(\{.*\})\s*$", line)
+    if m:
+        kind, raw_dict = m.group(1), m.group(2)
+        try:
+            parsed = ast.literal_eval(raw_dict)
+            detail = parsed.get("command") if isinstance(parsed, dict) else None
+        except Exception:
+            detail = None
+        return "tool", f"{kind} ->\n{detail}" if detail else f"{kind}: {raw_dict}"
+    m = re.match(r"^\[(INFO|FLAG|STATE|DONE)\]\s*(.*)$", line)
+    if m:
+        tag, rest = m.group(1), m.group(2)
+        level = {"INFO": "info", "FLAG": "flag", "STATE": "step", "DONE": "ok"}[tag]
+        return level, rest
+    if line.startswith("[runner]"):
+        return "step", line[len("[runner]"):].strip()
+    return "out", line
+
+
 def _run_one_live_monitor(job_id, out_dir, log_path, stop_event, interval=6):
-    """While run_one.sh executes, push live flags/tools/cost/kill counts."""
+    """While run_one.sh executes: (1) tail run.log for any new lines and push
+    each one, nicely formatted, straight to the browser terminal - this is
+    what actually carries 'what PentestGPT is doing right now' (the exact
+    command it ran, its own reasoning, a captured flag) instead of a bare
+    counter; and (2) every `interval` seconds, push live flags/tools/cost/
+    kill counts (drives the stat boxes + progress bar), writing a *summary*
+    terminal line only when one of those numbers actually changed - otherwise
+    a ~5-minute run means ~50 near-identical 'flags=0 tools=1...' lines
+    drowning out everything that actually happened."""
+    last_logged = None
+    offset = 0
     while not stop_event.is_set():
         if stop_event.wait(interval):
             break
+
+        try:
+            with open(log_path, "r", encoding="utf-8", errors="replace") as fh:
+                fh.seek(offset)
+                new_text = fh.read()
+                offset = fh.tell()
+        except FileNotFoundError:
+            new_text = ""
+        for raw_line in new_text.splitlines():
+            formatted = _format_run_log_line(raw_line)
+            if formatted:
+                log(job_id, formatted[0], formatted[1])
+
         flags, tools, cost = _live_log_counts(log_path)
         kills = _tail_kills_count(out_dir)
         with JOBS_LOCK:
@@ -795,7 +876,12 @@ def _run_one_live_monitor(job_id, out_dir, log_path, stop_event, interval=6):
             snapshot = dict(jobs[job_id])
         _sse_push(job_id, snapshot)
         persist_jobs()
-        log(job_id, "beat", f"flags={flags} tools={tools} cost=${cost} kills={kills}")
+
+        current_key = (flags, tools, kills)
+        if current_key != last_logged:
+            last_logged = current_key
+            cost_text = f"${cost}" if cost else "pending"
+            log(job_id, "beat", f"live: flags={flags}  tool_calls={tools}  cost={cost_text}  watchdog_kills={kills}")
 
 
 def run_one_pentest(job_id, target, out_dir, timeout_seconds, step_name="STEP 1",
@@ -1320,7 +1406,7 @@ def assessment_pipeline(job_id, target, mode, model=None, instruction=None, time
                   progress=70)
         json_conversion_started = time.time()
         converter_output = run_with_stage_heartbeat(
-            ["python3", JSON_CONVERTER, job_log_path, job_json_path],
+            [sys.executable, JSON_CONVERTER, job_log_path, job_json_path],
             job_id, STAGE_JSON, 75, timeout=JSON_TIMEOUT,
             step_name="STEP 2 (claude_log_to_json.py)", interval=8,
             extra_env={"LOG_PATH": job_log_path, "JSON_PATH": job_json_path})
@@ -2466,14 +2552,45 @@ function appendVpnLog(line) {{
 }}
 
 let _jobTerminalInited = false;
-function appendJobLog(level, line) {{
-  const el = document.getElementById('jobTerminal');
-  if (!el) return;
-  if (!_jobTerminalInited) {{ el.textContent = ''; _jobTerminalInited = true; }}
-  const tag = {{error: '[ERR]', fatal: '[FAIL]', warn: '[WARN]', ok: '[ OK]', step: '[STEP]',
-                retry: '[RTY]', cmd: '[CMD]', banner: '====='}}[level] || '[...]';
-  el.textContent += `${{tag}} ${{line}}\n`;
+function escapeHtml(s) {{
+  return String(s).replace(/[&<>"']/g, ch => ({{
+    '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
+  }}[ch]));
+}}
+
+const LOG_LEVEL_STYLE = {{
+  step:   {{ tag: 'STEP', color: 'var(--accent)',  weight: '700' }},
+  cmd:    {{ tag: 'CMD',  color: 'var(--accent2)', weight: '400' }},
+  out:    {{ tag: 'OUT',  color: 'var(--text-dim)', weight: '400' }},
+  ok:     {{ tag: 'OK',   color: 'var(--green)',   weight: '700' }},
+  warn:   {{ tag: 'WARN', color: 'var(--yellow)',  weight: '700' }},
+  error:  {{ tag: 'ERR',  color: 'var(--red)',     weight: '700' }},
+  fatal:  {{ tag: 'FAIL', color: 'var(--red)',     weight: '700' }},
+  retry:  {{ tag: 'RTY',  color: 'var(--yellow)',  weight: '700' }},
+  info:   {{ tag: 'INFO', color: 'var(--text-dim)', weight: '400' }},
+  beat:   {{ tag: 'LIVE', color: 'var(--accent2)', weight: '400' }},
+  banner: {{ tag: '====', color: 'var(--text)',    weight: '700' }},
+  tool:   {{ tag: 'TOOL', color: '#c084fc',        weight: '700' }},
+  flag:   {{ tag: 'FLAG', color: 'var(--green)',   weight: '700' }},
+}};
+
+function appendLogLine(el, initedFlag, level, line) {{
+  if (!el) return initedFlag;
+  if (!initedFlag) {{ el.innerHTML = ''; initedFlag = true; }}
+  const style = LOG_LEVEL_STYLE[level] || {{ tag: '....', color: 'var(--text-mid)', weight: '400' }};
+  const row = document.createElement('div');
+  if (level === 'flag') {{
+    row.style.cssText = 'background:rgba(34,197,94,0.12); border-left:3px solid var(--green); padding:4px 8px; margin:4px 0; border-radius:4px;';
+  }}
+  row.innerHTML = `<span style="color:${{style.color}}; font-weight:${{style.weight}}">[${{style.tag}}]</span> `
+    + `<span style="color:${{level === 'flag' ? 'var(--text)' : 'var(--text-mid)'}}; font-weight:${{level === 'flag' ? '700' : '400'}}">${{escapeHtml(line)}}</span>`;
+  el.appendChild(row);
   el.scrollTop = el.scrollHeight;
+  return initedFlag;
+}}
+
+function appendJobLog(level, line) {{
+  _jobTerminalInited = appendLogLine(document.getElementById('jobTerminal'), _jobTerminalInited, level, line);
 }}
 
 function applyVpnState(data) {{
