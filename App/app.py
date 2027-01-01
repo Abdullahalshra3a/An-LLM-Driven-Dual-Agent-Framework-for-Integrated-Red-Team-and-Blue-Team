@@ -165,6 +165,12 @@ SOC_HOST           = os.environ.get("SOC_HOST", _SOC_HOST_PLACEHOLDER)
 SOC_SAMPLES_DIR    = os.environ.get("SOC_SAMPLES_DIR", _SOC_SAMPLES_DIR_PLACEHOLDER)
 SOC_REPORTS_DIR    = os.environ.get("SOC_REPORTS_DIR", _SOC_REPORTS_DIR_PLACEHOLDER)
 SOC_RUN_SCRIPT     = os.environ.get("SOC_RUN_SCRIPT", _SOC_RUN_SCRIPT_PLACEHOLDER)
+# auto: "local" (run Soc Side/run_soc.py directly, no network - how every
+# official report was actually produced) unless every SOC_* above is a real,
+# non-placeholder value, in which case "remote" (rsync+SSH to SOC_HOST, the
+# two-machine design). Force one explicitly with SOC_MODE=local|remote.
+SOC_MODE           = os.environ.get("SOC_MODE", "auto").strip().lower()
+LOCAL_SOC_DIR       = REPO_ROOT / "Soc Side"
 SOC_PREFLIGHT_SSH_TIMEOUT = int(os.environ.get("SOC_PREFLIGHT_SSH_TIMEOUT", "8"))
 MAX_RETRIES        = int(os.environ.get("MAX_RETRIES", "3"))
 RETRY_DELAY        = int(os.environ.get("RETRY_DELAY", "5"))
@@ -518,6 +524,74 @@ def _unconfigured_soc_settings():
     return [name for name, value in current.items() if value == _SOC_PLACEHOLDERS[name]]
 
 
+def _effective_soc_mode():
+    if SOC_MODE in ("local", "remote"):
+        return SOC_MODE
+    return "local" if _unconfigured_soc_settings() else "remote"
+
+
+def _local_soc_venv_python():
+    venv_python = LOCAL_SOC_DIR / ".venv" / "bin" / "python3"
+    return str(venv_python) if venv_python.is_file() else "python3"
+
+
+def run_soc_local(job_id, json_path, docx_path, timeout):
+    """Mirror build_remote_soc_command's own fallback sequence (try an exact
+    output path, then json-only, then bare, then scan for a new/the latest
+    DOCX) but as one direct local subprocess - no rsync, no SSH. This is how
+    every one of the 12 official reports was actually produced."""
+    run_script = LOCAL_SOC_DIR / "run_soc.py"
+    if not run_script.is_file():
+        raise RuntimeError(f"run_soc.py not found at {run_script}")
+    python_bin = _local_soc_venv_python()
+
+    os.makedirs(os.path.dirname(docx_path) or ".", exist_ok=True)
+    if os.path.exists(docx_path):
+        os.remove(docx_path)
+    marker_time = time.time() - 2
+    env = {**os.environ, "SOC_REPORT_OUTPUT": docx_path,
+           "REPORT_OUTPUT_PATH": docx_path, "OUTPUT_DOCX": docx_path}
+
+    def _attempt(extra_args, label):
+        cmd = [python_bin, str(run_script), "once"] + extra_args
+        log(job_id, "cmd", f"{C.CYAN}{_cmd_text(cmd)}{C.RESET}  ({label}, local SOC mode)")
+        try:
+            result = subprocess.run(cmd, cwd=str(LOCAL_SOC_DIR), env=env,
+                                     capture_output=True, text=True, timeout=timeout)
+        except subprocess.TimeoutExpired as exc:
+            raise RuntimeError(f"Local SOC run timed out after {timeout}s") from exc
+        for line in (result.stdout or "").splitlines() + (result.stderr or "").splitlines():
+            if line.strip():
+                log(job_id, "out", f"{C.DIM}{line}{C.RESET}", sub=True)
+        return result
+
+    _attempt([json_path, docx_path], "attempt 1/3: json + out path")
+    if os.path.isfile(docx_path) and os.path.getsize(docx_path) > 0:
+        return
+    _attempt([json_path], "attempt 2/3: json path only")
+    if os.path.isfile(docx_path) and os.path.getsize(docx_path) > 0:
+        return
+    _attempt([], "attempt 3/3: bare invocation")
+    if os.path.isfile(docx_path) and os.path.getsize(docx_path) > 0:
+        return
+
+    reports_dir = LOCAL_SOC_DIR / "public_reports"
+    candidates = [p for p in reports_dir.glob("*.docx") if p.stat().st_mtime >= marker_time] if reports_dir.is_dir() else []
+    if len(candidates) == 1:
+        shutil.copyfile(candidates[0], docx_path)
+        log(job_id, "warn", f"Recovered DOCX from {candidates[0]} -> {docx_path}")
+        return
+    if len(candidates) > 1:
+        raise RuntimeError(f"SOC report ambiguity: {len(candidates)} new DOCX files in {reports_dir}")
+    if ALLOW_REMOTE_LATEST_FALLBACK and reports_dir.is_dir():
+        all_docx = sorted(reports_dir.glob("*.docx"), key=lambda p: p.stat().st_mtime, reverse=True)
+        if all_docx:
+            shutil.copyfile(all_docx[0], docx_path)
+            log(job_id, "warn", f"Latest-fallback: copied {all_docx[0]} -> {docx_path}")
+            return
+    raise RuntimeError("Local SOC run did not produce a DOCX report at the expected path.")
+
+
 def _check_soc_remote_ready():
     """SSH into the SOC machine and import the real DeepSeek client module there.
 
@@ -560,21 +634,32 @@ def preflight_checks():
         problems.append(f"JSON converter not found: {JSON_CONVERTER}")
     if not os.environ.get("ANTHROPIC_API_KEY", "").strip():
         problems.append("ANTHROPIC_API_KEY environment variable is required for PentestGPT.")
-    for binary in ("bash", "docker", "python3", "rsync", "ssh"):
+    soc_mode = _effective_soc_mode()
+    required_binaries = ["bash", "docker", "python3"]
+    if soc_mode == "remote":
+        required_binaries += ["rsync", "ssh"]
+    for binary in required_binaries:
         if not _which(binary):
             problems.append(f"Required command not found on PATH: {binary}")
 
-    unconfigured = _unconfigured_soc_settings()
-    if unconfigured:
-        problems.append(
-            "SOC machine settings are still placeholder values, not configured: "
-            + ", ".join(unconfigured)
-            + ". Set them as environment variables before starting an assessment."
-        )
+    if soc_mode == "remote":
+        unconfigured = _unconfigured_soc_settings()
+        if unconfigured:
+            problems.append(
+                "SOC machine settings are still placeholder values, not configured: "
+                + ", ".join(unconfigured)
+                + ". Set them as environment variables before starting an assessment."
+            )
+        else:
+            soc_problem = _check_soc_remote_ready()
+            if soc_problem:
+                problems.append(soc_problem)
     else:
-        soc_problem = _check_soc_remote_ready()
-        if soc_problem:
-            problems.append(soc_problem)
+        run_script = LOCAL_SOC_DIR / "run_soc.py"
+        if not run_script.is_file():
+            problems.append(f"Local SOC mode: run_soc.py not found at {run_script}")
+        if not (LOCAL_SOC_DIR / ".env").is_file():
+            problems.append(f"Local SOC mode: {LOCAL_SOC_DIR}/.env not found (needs DEEPSEEK_API_KEY).")
 
     return problems
 
@@ -1212,44 +1297,64 @@ def assessment_pipeline(job_id, target, mode, model=None, instruction=None, time
             newer_than=max(0, json_conversion_started - 5),
             converter_output=converter_output)
         validate_json_file(job_json_path, job_id)
-        remote_json_path = f"{SOC_SAMPLES_DIR.rstrip('/')}/{os.path.basename(job_json_path)}"
+        soc_mode = _effective_soc_mode()
+        remote_json_path = f"{SOC_SAMPLES_DIR.rstrip('/')}/{os.path.basename(job_json_path)}" if soc_mode == "remote" else None
         log(job_id, "ok", f"{C.BGREEN}STEP 2 - JSON ready{C.RESET}")
+        log(job_id, "info", f"SOC mode for this run: {C.BYELLOW}{soc_mode}{C.RESET}"
+            + (f" ({SOC_USER}@{SOC_HOST})" if soc_mode == "remote" else f" ({LOCAL_SOC_DIR})"))
 
-        # -- STEP 3 -- rsync JSON -> SOC ----------------------------------------
-        log(job_id, "step", f"{C.BOLD}STEP 3/5{C.RESET} - Sending JSON to SOC {C.BYELLOW}{SOC_HOST}{C.RESET}")
-        set_stage(job_id, STAGE_SEND_SOC,
-                  f"Transmitting structured findings to SOC machine ({SOC_HOST})...",
-                  progress=78)
-        run_with_stage_heartbeat(
-            ["rsync", "-avz", "--progress", job_json_path, f"{SOC_USER}@{SOC_HOST}:{SOC_SAMPLES_DIR}/"],
-            job_id, STAGE_SEND_SOC, 82, timeout=TRANSFER_TIMEOUT, step_name="STEP 3 (rsync JSON -> SOC)", interval=8)
-        log(job_id, "ok", f"{C.BGREEN}STEP 3 - JSON delivered{C.RESET}")
+        # -- STEP 3 -- rsync JSON -> SOC (remote mode only) ---------------------
+        log(job_id, "step", f"{C.BOLD}STEP 3/5{C.RESET} - Sending JSON to SOC")
+        if soc_mode == "remote":
+            set_stage(job_id, STAGE_SEND_SOC,
+                      f"Transmitting structured findings to SOC machine ({SOC_HOST})...",
+                      progress=78)
+            run_with_stage_heartbeat(
+                ["rsync", "-avz", "--progress", job_json_path, f"{SOC_USER}@{SOC_HOST}:{SOC_SAMPLES_DIR}/"],
+                job_id, STAGE_SEND_SOC, 82, timeout=TRANSFER_TIMEOUT, step_name="STEP 3 (rsync JSON -> SOC)", interval=8)
+            log(job_id, "ok", f"{C.BGREEN}STEP 3 - JSON delivered{C.RESET}")
+        else:
+            set_stage(job_id, STAGE_SEND_SOC, "Local SOC mode - no network transfer needed.", progress=82)
+            log(job_id, "ok", f"{C.BGREEN}STEP 3 - skipped (local SOC mode){C.RESET}")
 
-        # -- STEP 4 -- SSH run_soc.py ------------------------------------------
-        log(job_id, "step", f"{C.BOLD}STEP 4/5{C.RESET} - SOC Analysis on {C.BYELLOW}{SOC_HOST}{C.RESET}")
+        # -- STEP 4 -- SOC analysis (local subprocess, or SSH run_soc.py) ------
+        log(job_id, "step", f"{C.BOLD}STEP 4/5{C.RESET} - SOC Analysis"
+            + (f" on {C.BYELLOW}{SOC_HOST}{C.RESET}" if soc_mode == "remote" else f" {C.BYELLOW}(local){C.RESET}"))
         set_stage(job_id, STAGE_SOC_RUN,
                   "SOC Analysis Agent generating professional security report...",
                   progress=85)
-        remote_soc_cmd = build_remote_soc_command(job_id, remote_json_path, remote_docx_path)
-        run_with_stage_heartbeat(
-            [
-                "ssh", "-T",
-                "-o", "StrictHostKeyChecking=no",
-                "-o", "ConnectTimeout=20",
-                "-o", "BatchMode=yes",
-                f"{SOC_USER}@{SOC_HOST}",
-                remote_soc_cmd,
-            ],
-            job_id, STAGE_SOC_RUN, 92, timeout=SOC_TIMEOUT, step_name="STEP 4 (SSH run_soc.py)", interval=10)
+        if soc_mode == "remote":
+            remote_soc_cmd = build_remote_soc_command(job_id, remote_json_path, remote_docx_path)
+            run_with_stage_heartbeat(
+                [
+                    "ssh", "-T",
+                    "-o", "StrictHostKeyChecking=no",
+                    "-o", "ConnectTimeout=20",
+                    "-o", "BatchMode=yes",
+                    f"{SOC_USER}@{SOC_HOST}",
+                    remote_soc_cmd,
+                ],
+                job_id, STAGE_SOC_RUN, 92, timeout=SOC_TIMEOUT, step_name="STEP 4 (SSH run_soc.py)", interval=10)
+        else:
+            stop_event = threading.Event()
+            threading.Thread(target=_stage_heartbeat,
+                              args=(job_id, STAGE_SOC_RUN, stop_event, 92, 10), daemon=True).start()
+            try:
+                run_soc_local(job_id, job_json_path, expected_docx_path, timeout=SOC_TIMEOUT)
+            finally:
+                stop_event.set()
         log(job_id, "ok", f"{C.BGREEN}STEP 4 - SOC report generated{C.RESET}")
 
-        # -- STEP 5 -- rsync DOCX <- SOC ---------------------------------------
-        log(job_id, "step", f"{C.BOLD}STEP 5/5{C.RESET} - Fetching DOCX from {C.BYELLOW}{SOC_HOST}{C.RESET}")
-        set_stage(job_id, STAGE_FETCH_DOC,
-                  "Retrieving completed DOCX report from SOC machine...", progress=92)
-        run_with_stage_heartbeat(
-            ["rsync", "-avz", "--progress", f"{SOC_USER}@{SOC_HOST}:{remote_docx_path}", expected_docx_path],
-            job_id, STAGE_FETCH_DOC, 99, timeout=TRANSFER_TIMEOUT, step_name="STEP 5 (rsync DOCX <- SOC)", interval=8)
+        # -- STEP 5 -- rsync DOCX <- SOC (remote mode only) ---------------------
+        log(job_id, "step", f"{C.BOLD}STEP 5/5{C.RESET} - Fetching DOCX")
+        if soc_mode == "remote":
+            set_stage(job_id, STAGE_FETCH_DOC,
+                      "Retrieving completed DOCX report from SOC machine...", progress=92)
+            run_with_stage_heartbeat(
+                ["rsync", "-avz", "--progress", f"{SOC_USER}@{SOC_HOST}:{remote_docx_path}", expected_docx_path],
+                job_id, STAGE_FETCH_DOC, 99, timeout=TRANSFER_TIMEOUT, step_name="STEP 5 (rsync DOCX <- SOC)", interval=8)
+        else:
+            set_stage(job_id, STAGE_FETCH_DOC, "Local SOC mode - report already in place.", progress=99)
 
         wait_for_file(expected_docx_path, job_id, step_name="STEP 5 - DOCX verification", retries=3, delay=2)
         log(job_id, "ok", f"{C.BGREEN}STEP 5 - Report ready: {report_filename}{C.RESET}")
@@ -1871,7 +1976,12 @@ FRONTEND_HTML = f"""<!DOCTYPE html>
     </div>
 
     <div class="card" style="max-width:700px">
-      <div class="section-label">DeepSeek API Key (saved on the SOC machine, over SSH)</div>
+      <div class="section-label">SOC Mode</div>
+      <div class="ticker" id="socModeStatus">Checking...</div>
+    </div>
+
+    <div class="card" style="max-width:700px">
+      <div class="section-label">DeepSeek API Key (saved on the SOC machine, over SSH - remote mode only)</div>
       <div class="ticker" id="deepseekStatus" style="margin-bottom:10px">Requires SOC_USER/SOC_HOST to be configured first.</div>
       <div class="target-row">
         <input type="password" id="deepseekKeyInput" placeholder="DeepSeek / SandBase key" autocomplete="off"
@@ -2361,11 +2471,23 @@ async function loadSettingsStatus() {{
     const data = await res.json();
     document.getElementById('anthropicStatus').textContent = data.anthropic_key_configured
       ? 'Currently configured.' : 'Not set yet - PentestGPT will refuse to run without it.';
-    const socProblem = (data.preflight || []).find(p => p.toLowerCase().includes('soc machine'));
-    const socUnconfigured = (data.preflight || []).some(p => p.toLowerCase().includes('placeholder'));
-    document.getElementById('deepseekStatus').textContent = socUnconfigured
-      ? 'Requires SOC_USER/SOC_HOST/SOC_RUN_SCRIPT to be configured first (env vars).'
-      : (socProblem ? ('Not confirmed: ' + socProblem) : 'SOC machine reachable and ready.');
+
+    const socMode = data.soc_mode || {{}};
+    document.getElementById('socModeStatus').textContent = socMode.effective === 'local'
+      ? `Local (setting=${{socMode.setting}}) - SOC analysis runs directly on this machine via ${{socMode.local_dir}}, no network needed. This is how every official report was produced.`
+      : `Remote (setting=${{socMode.setting}}) - SOC analysis runs on ${{data.paths ? data.paths.soc : 'the configured SOC machine'}} over SSH.`;
+
+    const socProblem = (data.preflight || []).find(p => p.toLowerCase().includes('soc') || p.toLowerCase().includes('run_soc'));
+    if (socMode.effective === 'local') {{
+      document.getElementById('deepseekStatus').textContent = socProblem
+        ? ('Local SOC mode issue: ' + socProblem)
+        : 'Local SOC mode active - this key only applies once you configure SOC_USER/SOC_HOST for remote mode.';
+    }} else {{
+      const socUnconfigured = (data.preflight || []).some(p => p.toLowerCase().includes('placeholder'));
+      document.getElementById('deepseekStatus').textContent = socUnconfigured
+        ? 'Requires SOC_USER/SOC_HOST/SOC_RUN_SCRIPT to be configured first (env vars).'
+        : (socProblem ? ('Not confirmed: ' + socProblem) : 'SOC machine reachable and ready.');
+    }}
   }} catch (err) {{
     document.getElementById('anthropicStatus').textContent = 'Could not check status: ' + err.message;
   }}
@@ -3087,6 +3209,11 @@ def api_health():
             "report_dir":     REPORT_LOCAL_DIR,
             "soc":            f"{SOC_USER}@{SOC_HOST}",
         },
+        "soc_mode": {
+            "setting":   SOC_MODE,
+            "effective": _effective_soc_mode(),
+            "local_dir": str(LOCAL_SOC_DIR),
+        },
         "pentestgpt": {
             "model":       PENTESTGPT_MODEL,
             "instruction": "custom (PENTESTGPT_INSTRUCTION set)" if PENTESTGPT_INSTRUCTION else "default (run_one.sh's own)",
@@ -3126,7 +3253,8 @@ if __name__ == "__main__":
     print(f"  Results root   : {RESULTS_ROOT}  (shared with every CLI run)")
     print(f"  Logs folder    : {GENERATED_LOGS_DIR}")
     print(f"  Reports folder : {REPORT_LOCAL_DIR}")
-    print(f"  SOC machine    : {SOC_USER}@{SOC_HOST}")
+    print(f"  SOC mode       : {_effective_soc_mode()}  (setting={SOC_MODE})  "
+          + (f"-> {SOC_USER}@{SOC_HOST}" if _effective_soc_mode() == "remote" else f"-> {LOCAL_SOC_DIR}"))
     _instruction_desc = "custom override set" if PENTESTGPT_INSTRUCTION else "run_one.sh's own default"
     print(f"  Instruction    : {_instruction_desc}")
     print(f"  Anthropic key  : {'set' if os.environ.get('ANTHROPIC_API_KEY', '').strip() else 'NOT SET'}")
