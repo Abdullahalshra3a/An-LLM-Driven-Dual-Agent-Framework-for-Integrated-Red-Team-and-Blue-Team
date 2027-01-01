@@ -34,7 +34,7 @@ Keep these three separate in anything you write about this project — they are 
 ## System Architecture & Data Flow
 
 <details>
-<summary><img src="https://img.shields.io/badge/📊%20CLICK%20TO%20EXPAND-Detailed%20Pipeline%20Diagram%20(3%20models%2C%20infra%2C%20monitoring%2C%20deliverable)-4472C4?style=for-the-badge" alt="Click to expand"/></summary>
+<summary><kbd>▶ CLICK TO EXPAND</kbd> &nbsp; <b>📊 Detailed Pipeline Diagram (3 models, infra, monitoring, deliverable)</b></summary>
 <br>
 
 ```mermaid
@@ -154,7 +154,7 @@ docker exec -u root pentestgpt chown -R pentester:pentester /workspace
 ```
 
 <details>
-<summary><img src="https://img.shields.io/badge/⚠️%20CLICK%20TO%20EXPAND-Why%20a%20Branch%20Clone%20of%20v1.0.0%20Silently%20Fails-6A1B9A?style=for-the-badge" alt="Click to expand"/></summary>
+<summary><kbd>▶ CLICK TO EXPAND</kbd> &nbsp; <b>⚠️ Why a Branch Clone of v1.0.0 Silently Fails</b></summary>
 <br>
 
 The `v1.0.0` tag upstream is an **annotated tag pointing at a tree, not a commit** — a branched clone silently checks out `main` instead, with no error. `git archive` is the only reliable way to get the real `v1.0.0` tree. Symptoms of getting this wrong: `No rule to make target 'config'`, then later `pentestgpt: command not found` (exit 127).
@@ -219,7 +219,7 @@ bash collect_results.sh && cat results/summary.csv
 ## Full Deployment (two machines + web UI)
 
 <details>
-<summary><img src="https://img.shields.io/badge/🏗️%20CLICK%20TO%20EXPAND-Original%20Two%20Machine%20Flask%20Design-2E7D32?style=for-the-badge" alt="Click to expand"/></summary>
+<summary><kbd>▶ CLICK TO EXPAND</kbd> &nbsp; <b>🏗️ Original Two-Machine Flask Design</b></summary>
 
 ### Architecture
 
@@ -316,7 +316,7 @@ curl -OJ http://127.0.0.1:5000/api/download/JOB_ID
 ## Troubleshooting
 
 <details>
-<summary><img src="https://img.shields.io/badge/🔧%20CLICK%20TO%20EXPAND-17%20Known%20Issues%20and%20Fixes-C62828?style=for-the-badge" alt="Click to expand"/></summary>
+<summary><kbd>▶ CLICK TO EXPAND</kbd> &nbsp; <b>🔧 17 Known Issues and Fixes</b></summary>
 
 **PentestGPT / Docker**
 - **`No rule to make target 'config'` / `command not found` / exit 127** — wrong PentestGPT version; re-pin `v1.0.0` with `git archive` (see the box above), verify with `docker exec pentestgpt pentestgpt --version`.
