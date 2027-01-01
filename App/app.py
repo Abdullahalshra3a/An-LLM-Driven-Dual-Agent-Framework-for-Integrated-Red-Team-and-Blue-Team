@@ -1986,13 +1986,28 @@ FRONTEND_HTML = f"""<!DOCTYPE html>
     </div>
 
     <div class="card" style="max-width:700px">
-      <div class="section-label">DeepSeek API Key (saved on the SOC machine, over SSH - remote mode only)</div>
-      <div class="ticker" id="deepseekStatus" style="margin-bottom:10px">Requires SOC_USER/SOC_HOST to be configured first.</div>
-      <div class="target-row">
-        <input type="password" id="deepseekKeyInput" placeholder="DeepSeek / SandBase key" autocomplete="off"
-               style="flex:1; background:var(--bg3); border:1px solid var(--border); border-radius:6px; color:var(--text); padding:10px 14px; font-family:inherit; font-size:13px"/>
-        <button class="btn btn-primary" onclick="saveDeepseekKey()">Save to SOC machine</button>
+      <div class="section-label" id="deepseekSectionLabel">DeepSeek API Key</div>
+      <div class="ticker" id="deepseekStatus" style="margin-bottom:10px">Checking...</div>
+
+      <label style="font-size:11px; color:var(--text-dim); margin-bottom:4px; display:block">API key (SandBase or DeepSeek's own - same model either way)</label>
+      <input type="password" id="deepseekKeyInput" placeholder="DeepSeek / SandBase key" autocomplete="off"
+             style="width:100%; background:var(--bg3); border:1px solid var(--border); border-radius:6px; color:var(--text); padding:10px 14px; font-family:inherit; font-size:13px; margin-bottom:10px"/>
+
+      <label style="font-size:11px; color:var(--text-dim); margin-bottom:4px; display:block">Base URL (optional - leave blank to keep whatever is already set)</label>
+      <input type="text" id="deepseekBaseUrlInput" placeholder="https://api.sandbase.ai/v1  or  https://api.deepseek.com" autocomplete="off"
+             style="width:100%; background:var(--bg3); border:1px solid var(--border); border-radius:6px; color:var(--text); padding:10px 14px; font-family:inherit; font-size:13px; margin-bottom:10px"/>
+
+      <label style="font-size:11px; color:var(--text-dim); margin-bottom:4px; display:block">Model (optional - must match the API key's own provider)</label>
+      <input type="text" id="deepseekModelInput" placeholder="deepseek/deepseek-v4.1-flash:free  or  deepseek-flash" autocomplete="off"
+             style="width:100%; background:var(--bg3); border:1px solid var(--border); border-radius:6px; color:var(--text); padding:10px 14px; font-family:inherit; font-size:13px; margin-bottom:10px"/>
+
+      <div style="display:flex; gap:8px; margin-bottom:10px">
+        <button class="adv-toggle" style="padding:0" onclick="fillDeepseekPreset('sandbase')">Fill SandBase values</button>
+        <span style="color:var(--text-dim)">·</span>
+        <button class="adv-toggle" style="padding:0" onclick="fillDeepseekPreset('direct')">Fill direct-DeepSeek values</button>
       </div>
+
+      <button class="btn btn-primary" id="deepseekSaveBtn" onclick="saveDeepseekKey()">Save</button>
       <div class="error-banner" id="deepseekKeyError"></div>
     </div>
   </div>
@@ -2484,10 +2499,17 @@ async function loadSettingsStatus() {{
 
     const socProblem = (data.preflight || []).find(p => p.toLowerCase().includes('soc') || p.toLowerCase().includes('run_soc'));
     if (socMode.effective === 'local') {{
-      document.getElementById('deepseekStatus').textContent = socProblem
-        ? ('Local SOC mode issue: ' + socProblem)
-        : 'Local SOC mode active - this key only applies once you configure SOC_USER/SOC_HOST for remote mode.';
+      document.getElementById('deepseekSectionLabel').textContent = 'DeepSeek API Key (saved locally - no SSH needed)';
+      const dl = socMode.deepseek_local || {{}};
+      const parts = [
+        dl.key_configured ? 'key: configured' : 'key: NOT SET',
+        'base_url: ' + (dl.base_url || '(default, SandBase)'),
+        'model: ' + (dl.model || '(default, SandBase slug)'),
+      ];
+      document.getElementById('deepseekStatus').textContent =
+        (socProblem ? ('Issue: ' + socProblem + ' - ') : '') + parts.join(' | ');
     }} else {{
+      document.getElementById('deepseekSectionLabel').textContent = 'DeepSeek API Key (saved on the SOC machine, over SSH)';
       const socUnconfigured = (data.preflight || []).some(p => p.toLowerCase().includes('placeholder'));
       document.getElementById('deepseekStatus').textContent = socUnconfigured
         ? 'Requires SOC_USER/SOC_HOST/SOC_RUN_SCRIPT to be configured first (env vars).'
@@ -2518,19 +2540,36 @@ async function saveAnthropicKey(persist) {{
   }}
 }}
 
+const DEEPSEEK_PRESETS = {{
+  sandbase: {{ base_url: 'https://api.sandbase.ai/v1', model: 'deepseek/deepseek-v4.1-flash:free' }},
+  direct:   {{ base_url: 'https://api.deepseek.com',   model: 'deepseek-flash' }},
+}};
+
+function fillDeepseekPreset(name) {{
+  const preset = DEEPSEEK_PRESETS[name];
+  if (!preset) return;
+  document.getElementById('deepseekBaseUrlInput').value = preset.base_url;
+  document.getElementById('deepseekModelInput').value = preset.model;
+}}
+
 async function saveDeepseekKey() {{
-  const input = document.getElementById('deepseekKeyInput');
+  const keyInput = document.getElementById('deepseekKeyInput');
+  const baseUrlInput = document.getElementById('deepseekBaseUrlInput');
+  const modelInput = document.getElementById('deepseekModelInput');
   const errEl = document.getElementById('deepseekKeyError');
   errEl.style.display = 'none';
-  if (!input.value.trim()) {{ errEl.textContent = 'Enter a key first.'; errEl.style.display = 'block'; return; }}
+  if (!keyInput.value.trim()) {{ errEl.textContent = 'Enter a key first.'; errEl.style.display = 'block'; return; }}
+  const body = {{ api_key: keyInput.value.trim() }};
+  if (baseUrlInput.value.trim()) body.base_url = baseUrlInput.value.trim();
+  if (modelInput.value.trim()) body.model = modelInput.value.trim();
   try {{
     const res = await fetchWithAuth('/api/settings/deepseek-key', {{
       method: 'POST', headers: {{'Content-Type': 'application/json'}},
-      body: JSON.stringify({{ api_key: input.value.trim() }}),
+      body: JSON.stringify(body),
     }});
     const data = await res.json();
     if (!res.ok) {{ errEl.textContent = data.error || 'Failed.'; errEl.style.display = 'block'; return; }}
-    input.value = '';
+    keyInput.value = ''; baseUrlInput.value = ''; modelInput.value = '';
     loadSettingsStatus();
   }} catch (err) {{
     errEl.textContent = 'Failed: ' + err.message;
@@ -3136,6 +3175,28 @@ def api_vpn_disconnect():
 # DeepSeek key is sent to the SOC machine over its STDIN, never as a command
 # argument, so it cannot show up in `ps aux` on either machine.
 # ─────────────────────────────────────────────────────────────────────────────
+def _read_local_deepseek_config():
+    """Non-secret DeepSeek settings currently configured in the local
+    Soc Side/.env - never the key value itself, just whether one is set."""
+    env_path = LOCAL_SOC_DIR / ".env"
+    result = {"key_configured": False, "base_url": None, "model": None, "env_path": str(env_path)}
+    if not env_path.is_file():
+        return result
+    try:
+        with open(env_path, "r", encoding="utf-8") as fh:
+            for line in fh:
+                line = line.strip()
+                if line.startswith("DEEPSEEK_API_KEY=") and line.split("=", 1)[1].strip():
+                    result["key_configured"] = True
+                elif line.startswith("DEEPSEEK_BASE_URL="):
+                    result["base_url"] = line.split("=", 1)[1].strip()
+                elif line.startswith("DEEPSEEK_MODEL="):
+                    result["model"] = line.split("=", 1)[1].strip()
+    except Exception:
+        pass
+    return result
+
+
 def _update_env_file(path, key, value):
     """Atomically add/replace one KEY=value line in a .env file, 0600 perms."""
     lines = []
@@ -3185,12 +3246,41 @@ def api_set_anthropic_key():
 
 @app.route("/api/settings/deepseek-key", methods=["POST"])
 def api_set_deepseek_key():
+    """Update DEEPSEEK_API_KEY and, optionally, DEEPSEEK_BASE_URL/DEEPSEEK_MODEL
+    together as one matched set (SandBase values, or DeepSeek's own direct
+    API values - mixing a key from one with the other's base_url fails).
+    Writes Soc Side/.env directly when SOC mode is local (this project's
+    actual setup - no SSH needed); SSHes to the SOC machine when remote."""
     data = request.get_json(silent=True) or {}
     api_key = str(data.get("api_key") or "").strip()
+    base_url = str(data.get("base_url") or "").strip()
+    model = str(data.get("model") or "").strip()
     if not api_key:
         return jsonify({"error": "api_key is required."}), 400
-    if _has_control_chars(api_key):
-        return jsonify({"error": "Invalid key (contains control characters)."}), 400
+    for label, value in (("api_key", api_key), ("base_url", base_url), ("model", model)):
+        if value and _has_control_chars(value):
+            return jsonify({"error": f"Invalid {label} (contains control characters)."}), 400
+
+    updates = {"DEEPSEEK_API_KEY": api_key}
+    if base_url:
+        updates["DEEPSEEK_BASE_URL"] = base_url
+    if model:
+        updates["DEEPSEEK_MODEL"] = model
+
+    soc_mode = _effective_soc_mode()
+
+    if soc_mode == "local":
+        env_path = LOCAL_SOC_DIR / ".env"
+        try:
+            os.makedirs(LOCAL_SOC_DIR, exist_ok=True)
+            for key, value in updates.items():
+                _update_env_file(str(env_path), key, value)
+        except Exception as exc:
+            return jsonify({"error": f"Could not update {env_path}: {exc}"}), 500
+        log(None, "ok",
+            f"DeepSeek settings updated locally at {env_path} "
+            f"({', '.join(updates)} - values not logged).")
+        return jsonify({"status": "ok", "mode": "local", "updated": list(updates)}), 200
 
     unconfigured = _unconfigured_soc_settings()
     if unconfigured:
@@ -3198,22 +3288,27 @@ def api_set_deepseek_key():
             "error": "Configure SOC machine settings first: " + ", ".join(unconfigured),
         }), 400
 
-    soc_script_dir = _shell_quote(str(Path(SOC_RUN_SCRIPT).parent))
-    remote_script = (
-        "set -e; "
-        f"cd {soc_script_dir}; "
-        "key=$(cat); "
-        "touch .env; "
-        "grep -v '^DEEPSEEK_API_KEY=' .env > .env.tmp 2>/dev/null || true; "
-        "printf 'DEEPSEEK_API_KEY=%s\\n' \"$key\" >> .env.tmp; "
-        "mv .env.tmp .env; "
-        "chmod 600 .env"
+    # Ship a small inline Python snippet rather than bash text surgery, so
+    # only the keys actually supplied are touched and every other line in
+    # the remote .env is preserved exactly as-is.
+    remote_python = (
+        "import json,sys,os\n"
+        "updates=json.loads(sys.stdin.read())\n"
+        "path='.env'\n"
+        "lines=open(path).readlines() if os.path.isfile(path) else []\n"
+        "keys=set(updates)\n"
+        "out=[l for l in lines if l.split('=',1)[0].strip() not in keys]\n"
+        "for k,v in updates.items(): out.append(f'{k}={v}\\n')\n"
+        "open(path,'w').writelines(out)\n"
+        "os.chmod(path,0o600)\n"
     )
+    soc_script_dir = _shell_quote(str(Path(SOC_RUN_SCRIPT).parent))
+    remote_script = f"set -e; cd {soc_script_dir}; python3 -c {_shell_quote(remote_python)}"
     try:
         result = subprocess.run(
             ["ssh", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=no",
              "-o", "ConnectTimeout=10", f"{SOC_USER}@{SOC_HOST}", remote_script],
-            input=api_key, capture_output=True, text=True, timeout=20,
+            input=json.dumps(updates), capture_output=True, text=True, timeout=20,
         )
     except Exception as exc:
         return jsonify({"error": f"Could not reach SOC machine: {exc}"}), 500
@@ -3221,8 +3316,10 @@ def api_set_deepseek_key():
         detail = (result.stderr or result.stdout or "").strip()[-300:]
         return jsonify({"error": f"Remote update failed: {detail}"}), 500
 
-    log(None, "ok", f"DEEPSEEK_API_KEY updated on SOC machine ({SOC_USER}@{SOC_HOST}) - value not logged.")
-    return jsonify({"status": "ok"}), 200
+    log(None, "ok",
+        f"DeepSeek settings updated on SOC machine ({SOC_USER}@{SOC_HOST}): "
+        f"{', '.join(updates)} (values not logged).")
+    return jsonify({"status": "ok", "mode": "remote", "updated": list(updates)}), 200
 
 
 @app.route("/api/health", methods=["GET"])
@@ -3251,6 +3348,7 @@ def api_health():
             "setting":   SOC_MODE,
             "effective": _effective_soc_mode(),
             "local_dir": str(LOCAL_SOC_DIR),
+            "deepseek_local": _read_local_deepseek_config() if _effective_soc_mode() == "local" else None,
         },
         "pentestgpt": {
             "model":       PENTESTGPT_MODEL,
