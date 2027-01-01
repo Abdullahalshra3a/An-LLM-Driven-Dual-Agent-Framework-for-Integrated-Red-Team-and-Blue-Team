@@ -107,13 +107,17 @@ def log(job_id, level, msg, sub=False):
     line = f"{C.DIM}{ts()}{C.RESET}  {prefix}  {C.DIM}[{short}]{C.RESET}  {indent}{msg}"
     with LOG_LOCK:
         print(line, flush=True)
+    if job_id:
+        _job_push_log(job_id, level, (f"  {msg}" if sub else msg))
 
-def log_banner(title, color=C.BBLUE):
+def log_banner(title, color=C.BBLUE, job_id=None):
     with LOG_LOCK:
         print(f"\n{C.BOLD}{color}{title}{C.RESET}\n", flush=True)
+    if job_id:
+        _job_push_log(job_id, "banner", title)
 
-def log_success(t): log_banner(f"OK  {t}", C.BGREEN)
-def log_fail(t):    log_banner(f"FAIL  {t}", C.BRED)
+def log_success(t, job_id=None): log_banner(f"OK  {t}", C.BGREEN, job_id=job_id)
+def log_fail(t, job_id=None):    log_banner(f"FAIL  {t}", C.BRED, job_id=job_id)
 
 # PATH CONFIGURATION
 
@@ -225,6 +229,8 @@ STAGE_FAILED    = "failed"
 # In-memory job store  +  per-job SSE subscriber queues
 jobs: dict = {}
 sse_subscribers: dict = {}   # job_id -> list[queue.Queue]
+job_log_lines: dict = {}     # job_id -> list[{"level","line"}] (bounded, last 500)
+JOB_LOG_LOCK = threading.Lock()
 
 # JOB STATE + SSE PUSH
 def _status_payload(snapshot):
@@ -276,7 +282,7 @@ def set_stage(job_id, stage, message, progress=None, status=None):
 
 def _sse_push(job_id, snapshot):
     """Send snapshot to every SSE queue registered for this job."""
-    payload = json.dumps(_status_payload(snapshot))
+    payload = json.dumps({"type": "state", **_status_payload(snapshot)})
     with SSE_LOCK:
         queues = list(sse_subscribers.get(job_id, []))
     for q in queues:
@@ -290,6 +296,29 @@ def _sse_push(job_id, snapshot):
                 pass
             except queue.Full:
                 pass
+
+
+def _job_push_log(job_id, level, msg):
+    """Mirror every log(job_id, ...) call into that job's own live terminal
+    in the browser (same SSE channel as its state updates) - reusing the
+    one shared logging call site already used throughout the pipeline,
+    instead of a second log-writing mechanism to keep in sync."""
+    if not job_id:
+        return
+    with JOB_LOG_LOCK:
+        lines = job_log_lines.setdefault(job_id, [])
+        lines.append({"level": level, "line": msg})
+        del lines[:-500]
+    with SSE_LOCK:
+        queues = list(sse_subscribers.get(job_id, []))
+    if not queues:
+        return
+    payload = json.dumps({"type": "log", "level": level, "line": msg})
+    for q in queues:
+        try:
+            q.put_nowait(payload)
+        except queue.Full:
+            pass
 
 
 @contextlib.contextmanager
@@ -1203,7 +1232,7 @@ def assessment_pipeline(job_id, target, mode, model=None, instruction=None, time
         _sse_push(job_id, snapshot)
         persist_jobs()
 
-        log_banner(f"PIPELINE START  |  target={target}  |  job={job_id[:8]}")
+        log_banner(f"PIPELINE START  |  target={target}  |  job={job_id[:8]}", job_id=job_id)
         os.makedirs(out_dir, exist_ok=True)
         os.makedirs(GENERATED_LOGS_DIR, exist_ok=True)
         os.makedirs(REPORT_LOCAL_DIR,   exist_ok=True)
@@ -1376,11 +1405,11 @@ def assessment_pipeline(job_id, target, mode, model=None, instruction=None, time
             snapshot = dict(jobs[job_id])
         _sse_push(job_id, snapshot)
         persist_jobs()
-        log_success(f"PIPELINE COMPLETE  |  job={job_id[:8]}  |  {report_filename}")
+        log_success(f"PIPELINE COMPLETE  |  job={job_id[:8]}  |  {report_filename}", job_id=job_id)
 
     except Exception as exc:
         msg = str(exc)
-        log_fail(f"PIPELINE FAILED - {msg}")
+        log_fail(f"PIPELINE FAILED - {msg}", job_id=job_id)
         with JOBS_LOCK:
             failed_stage = jobs.get(job_id, {}).get("stage") or STAGE_FAILED
             jobs[job_id].update({
@@ -1656,6 +1685,7 @@ FRONTEND_HTML = f"""<!DOCTYPE html>
     border: 1px solid rgba(239,68,68,0.3);
     border-radius: 6px;
     font-size: 12px; color: #fca5a5;
+    white-space: pre-wrap; word-break: break-word;
   }}
   .stale-banner {{
     display: none;
@@ -1860,6 +1890,12 @@ FRONTEND_HTML = f"""<!DOCTYPE html>
 
     <!-- Ticker -->
     <div class="ticker" id="ticker">Initialising...</div>
+
+    <!-- Live terminal - every log() call the backend makes for this job,
+         in order, so nothing that happens is ever only in the server's
+         own console. -->
+    <div class="section-label" style="margin-top:14px">Live Terminal</div>
+    <pre class="specs-output" id="jobTerminal" style="max-height:260px; margin-bottom:14px">(waiting for output...)</pre>
 
     <!-- Download buttons -->
     <div class="download-row" id="evidenceRow" style="display:none">
@@ -2117,6 +2153,8 @@ async function startAssessment() {{
   ['statFlags', 'statTools', 'statCost', 'statKills'].forEach(id => {{
     document.getElementById(id).textContent = '-';
   }});
+  _jobTerminalInited = false;
+  document.getElementById('jobTerminal').textContent = '(waiting for output...)';
   document.getElementById('startBtn').disabled = true;
 
   try {{
@@ -2154,7 +2192,11 @@ function connectSSE() {{
   if (_sseSource) {{ _sseSource.close(); }}
   _sseSource = new EventSource(`/api/stream/${{_jobId}}${{authQuery()}}`);
   _sseSource.onmessage = e => {{
-    try {{ applyUpdate(JSON.parse(e.data)); }} catch(_) {{}}
+    try {{
+      const data = JSON.parse(e.data);
+      if (data.type === 'log') appendJobLog(data.level, data.line);
+      else applyUpdate(data);
+    }} catch(_) {{}}
   }};
   _sseSource.onerror = () => {{
     // SSE dropped - polling fallback is already running
@@ -2420,6 +2462,17 @@ function appendVpnLog(line) {{
   const el = document.getElementById('vpnTerminal');
   if (!_vpnInited) {{ el.textContent = ''; _vpnInited = true; }}
   el.textContent += line + '\\n';
+  el.scrollTop = el.scrollHeight;
+}}
+
+let _jobTerminalInited = false;
+function appendJobLog(level, line) {{
+  const el = document.getElementById('jobTerminal');
+  if (!el) return;
+  if (!_jobTerminalInited) {{ el.textContent = ''; _jobTerminalInited = true; }}
+  const tag = {{error: '[ERR]', fatal: '[FAIL]', warn: '[WARN]', ok: '[ OK]', step: '[STEP]',
+                retry: '[RTY]', cmd: '[CMD]', banner: '====='}}[level] || '[...]';
+  el.textContent += `${{tag}} ${{line}}\n`;
   el.scrollTop = el.scrollHeight;
 }}
 
@@ -2693,10 +2746,14 @@ def api_stream(job_id):
     with JOBS_LOCK:
         # Send current state immediately so browser doesn't wait for next change
         snapshot = dict(jobs[job_id])
+    with JOB_LOG_LOCK:
+        log_backlog = list(job_log_lines.get(job_id, []))
 
     def generate():
-        # Push current state right away
-        yield f"data: {json.dumps(_status_payload(snapshot))}\n\n"
+        # Replay the full terminal so far, then push current state
+        for entry in log_backlog:
+            yield f"data: {json.dumps({'type': 'log', **entry})}\n\n"
+        yield f"data: {json.dumps({'type': 'state', **_status_payload(snapshot)})}\n\n"
 
         try:
             while True:
@@ -2705,14 +2762,14 @@ def api_stream(job_id):
                     yield f"data: {payload}\n\n"
                     # Stop streaming once terminal state reached
                     data = json.loads(payload)
-                    if data.get("status") in ("completed", "failed"):
+                    if data.get("type") == "state" and data.get("status") in ("completed", "failed"):
                         break
                 except queue.Empty:
                     with JOBS_LOCK:
                         current = jobs.get(job_id)
                         if not current:
                             break
-                        heartbeat_payload = json.dumps(_status_payload(dict(current)))
+                        heartbeat_payload = json.dumps({"type": "state", **_status_payload(dict(current))})
                     yield f"data: {heartbeat_payload}\n\n"
                     if current.get("status") in ("completed", "failed"):
                         break
