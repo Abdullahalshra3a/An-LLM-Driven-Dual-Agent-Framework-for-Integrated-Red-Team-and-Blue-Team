@@ -253,7 +253,7 @@ SOC_REPORTS_DIR=/home/SOC_USER/soc_side/reports/docx
 SOC_RUN_SCRIPT=/home/SOC_USER/soc_side/run_soc.py
 ```
 
-**Verify `App/app.py`'s own hardcoded path variables** (`PENTEST_SCRIPT`, `JSON_CONVERTER`, `GENERATED_LOGS_DIR`, `REPORT_LOCAL_DIR`, `SOC_*`) match the `.env` values above — left as placeholders, Flask silently looks in the wrong place.
+**Verify `App/app.py`'s own hardcoded path variables** (`PENTEST_SCRIPT`, `JSON_CONVERTER`, `GENERATED_LOGS_DIR`, `REPORT_LOCAL_DIR`, `SOC_*`) match the `.env` values above. `preflight_checks()` validates all of this before a run starts: it names exactly which `SOC_*` variables are still placeholder values, and SSHes into the SOC machine to confirm it's reachable and that `DEEPSEEK_API_KEY` is actually configured there — so a misconfiguration now fails immediately at `/api/start` instead of silently surfacing after a ~40-minute PentestGPT run.
 
 ### SOC machine
 
@@ -291,6 +291,8 @@ rsync -av "$SOC_USER@$SOC_HOST:$SOC_REPORTS_DIR/" reports/
 ```
 
 ### Run it
+
+> **⚠️ Security note:** by default, Flask binds to `0.0.0.0:5000` (reachable from any machine that can reach this host — e.g. anyone else on the same Tailscale network, not just `localhost`), CORS allows any origin (`origins: "*"`), and `/api/start` requires **no authentication at all** unless you set `APP_API_KEY`. Combined with `ALLOW_PRIVATE_TARGETS=1` by default, anyone who can reach the port can launch a real assessment against any target they choose, without going through you. This is acceptable on an isolated Tailscale network you control, but set `APP_API_KEY` (and restrict Tailscale ACLs) before running this anywhere less trusted.
 
 ```bash
 source venv/bin/activate && set -a && source .env && set +a
