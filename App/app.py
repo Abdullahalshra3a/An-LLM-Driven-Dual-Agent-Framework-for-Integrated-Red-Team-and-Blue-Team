@@ -129,6 +129,16 @@ PENTESTGPT_MODEL   = os.environ.get("PENTESTGPT_MODEL", "claude-sonnet-5-6")
 PENTESTGPT_INSTRUCTION = os.environ.get("PENTESTGPT_INSTRUCTION", "").strip()
 JSON_CONVERTER     = os.environ.get("JSON_CONVERTER", str(REPO_ROOT / "Pentest side" / "claude_log_to_json.py"))
 RESULTS_ROOT       = os.environ.get("RESULTS_ROOT", str(REPO_ROOT / "results"))
+
+# HTB VPN (OpenVPN) - optional convenience tab, does not gate anything else.
+# The uploaded config always lands at this one fixed path (never the
+# browser-supplied filename), so the sudoers rule below can grant NOPASSWD
+# on an exact, unchanging command line instead of a wildcard.
+VPN_DIR            = os.environ.get("VPN_DIR", str(APP_DIR / "vpn"))
+VPN_CONFIG_PATH     = os.path.join(VPN_DIR, "htb.ovpn")
+OPENVPN_BIN         = os.environ.get("OPENVPN_BIN", "/usr/sbin/openvpn")
+VPN_PKILL_PATTERN   = f"{OPENVPN_BIN} --config {VPN_CONFIG_PATH} --script-security 0"
+MAX_VPN_CONFIG_BYTES = int(os.environ.get("MAX_VPN_CONFIG_BYTES", str(256 * 1024)))
 GENERATED_LOGS_DIR = os.environ.get("GENERATED_LOGS_DIR", str(APP_DIR / "Generated_logs"))
 JOB_STORE_PATH     = os.environ.get("JOB_STORE_PATH", str(Path(GENERATED_LOGS_DIR) / "jobs_state.json"))
 REPORT_LOCAL_DIR   = os.environ.get("REPORT_LOCAL_DIR", str(APP_DIR / "soc_report"))
@@ -577,6 +587,7 @@ def _route_requires_auth(path):
         "/api/evidence/",
         "/api/runs",
         "/api/specs",
+        "/api/vpn/",
     )
     return any(path == prefix or path.startswith(prefix) for prefix in protected_prefixes)
 
@@ -1387,6 +1398,7 @@ FRONTEND_HTML = f"""<!DOCTYPE html>
     font-family: inherit; font-size: 13px; font-weight: 600;
     letter-spacing: 0.04em; transition: all .15s;
   }}
+  .btn:disabled {{ opacity: .4; cursor: not-allowed; }}
   .btn-primary {{
     background: var(--accent);
     color: #fff;
@@ -1656,6 +1668,7 @@ FRONTEND_HTML = f"""<!DOCTYPE html>
     <button class="tab-btn active" data-tab="assess" onclick="switchTab('assess')">New Assessment</button>
     <button class="tab-btn" data-tab="history" onclick="switchTab('history')">Runs History</button>
     <button class="tab-btn" data-tab="specs" onclick="switchTab('specs')">System Specs</button>
+    <button class="tab-btn" data-tab="vpn" onclick="switchTab('vpn')">HTB VPN</button>
   </nav>
 
   <!-- ============ TAB: New Assessment ============ -->
@@ -1791,6 +1804,41 @@ FRONTEND_HTML = f"""<!DOCTYPE html>
     </div>
   </div>
   <!-- ============ /TAB: System Specs ============ -->
+
+  <!-- ============ TAB: HTB VPN ============ -->
+  <div class="tab-panel" id="tab-vpn">
+    <div class="card" style="max-width:700px">
+      <div class="section-label">HTB VPN (OpenVPN) - optional</div>
+
+      <div class="stats-grid" style="grid-template-columns: 1fr 1fr; margin-bottom:14px">
+        <div class="stat-box">
+          <div class="stat-value"><span class="badge badge-timeout" id="vpnStatusBadge">disconnected</span></div>
+          <div class="stat-label">Status</div>
+        </div>
+        <div class="stat-box" id="vpnIpRow" style="display:none; cursor:pointer" onclick="useVpnIpAsTarget()" title="Click to use as Target">
+          <div class="stat-value" id="vpnTunIp">-</div>
+          <div class="stat-label">tun0 IP (click to use)</div>
+        </div>
+      </div>
+      <div class="ticker" id="vpnMessage" style="margin-bottom:14px">No HTB VPN config uploaded yet.</div>
+
+      <div class="section-label">Upload your HTB .ovpn file</div>
+      <div class="target-row" style="margin-bottom:10px">
+        <input type="file" id="vpnFileInput" accept=".ovpn,.conf,.txt"
+               style="flex:1; background:var(--bg3); border:1px solid var(--border); border-radius:6px; color:var(--text); padding:8px; font-size:12px"/>
+        <button class="btn btn-primary" onclick="uploadVpnConfig()">Upload</button>
+      </div>
+
+      <div style="display:flex; gap:10px; margin-bottom:14px">
+        <button class="btn btn-success" id="vpnConnectBtn" onclick="vpnConnect()">Connect</button>
+        <button class="btn" id="vpnDisconnectBtn" style="background:var(--red); color:#fff" onclick="vpnDisconnect()" disabled>Disconnect</button>
+      </div>
+
+      <div class="section-label">Live connection log</div>
+      <pre class="specs-output" id="vpnTerminal" style="max-height:300px">(no output yet)</pre>
+    </div>
+  </div>
+  <!-- ============ /TAB: HTB VPN ============ -->
 
   <!-- Health indicator -->
   <div class="health">
@@ -2113,6 +2161,7 @@ function switchTab(name) {{
   document.querySelectorAll('.tab-panel').forEach(p => p.classList.toggle('active', p.id === 'tab-' + name));
   if (name === 'history') loadRunsHistory();
   if (name === 'specs' && document.getElementById('specsOutput').dataset.loaded !== '1') loadSpecs();
+  if (name === 'vpn') initVpnTab();
 }}
 
 // --- Runs History -------------------------------------------------------
@@ -2167,6 +2216,98 @@ async function loadSpecs() {{
   }} catch (err) {{
     out.textContent = 'Failed to load specs: ' + err.message;
   }}
+}}
+
+// --- HTB VPN (OpenVPN) ---------------------------------------------------
+let _vpnSSE = null;
+let _vpnInited = false;
+
+function initVpnTab() {{
+  loadVpnStatus();
+  if (_vpnSSE) return;
+  _vpnSSE = new EventSource(`/api/vpn/stream${{authQuery()}}`);
+  _vpnSSE.onmessage = e => {{
+    try {{
+      const data = JSON.parse(e.data);
+      if (data.type === 'log') appendVpnLog(data.line);
+      else if (data.type === 'state') applyVpnState(data);
+    }} catch (_) {{}}
+  }};
+}}
+
+async function loadVpnStatus() {{
+  try {{
+    const res = await fetchWithAuth('/api/vpn/status');
+    if (res.ok) applyVpnState(await res.json());
+  }} catch (_) {{}}
+}}
+
+function appendVpnLog(line) {{
+  const el = document.getElementById('vpnTerminal');
+  if (!_vpnInited) {{ el.textContent = ''; _vpnInited = true; }}
+  el.textContent += line + '\\n';
+  el.scrollTop = el.scrollHeight;
+}}
+
+function applyVpnState(data) {{
+  const badge = document.getElementById('vpnStatusBadge');
+  const cls = {{connected: 'badge-success', connecting: 'badge-partial', installing: 'badge-partial', error: 'badge-failed'}}[data.status] || 'badge-timeout';
+  badge.className = 'badge ' + cls;
+  badge.textContent = data.status || 'disconnected';
+  document.getElementById('vpnMessage').textContent = data.message || '';
+
+  const ipRow = document.getElementById('vpnIpRow');
+  if (data.tun_ip) {{
+    ipRow.style.display = 'block';
+    document.getElementById('vpnTunIp').textContent = data.tun_ip;
+  }} else {{
+    ipRow.style.display = 'none';
+  }}
+
+  const busy = data.status === 'connecting' || data.status === 'connected' || data.status === 'installing';
+  document.getElementById('vpnConnectBtn').disabled = busy;
+  document.getElementById('vpnDisconnectBtn').disabled = !busy;
+}}
+
+async function uploadVpnConfig() {{
+  const input = document.getElementById('vpnFileInput');
+  if (!input.files.length) {{ alert('Choose a .ovpn file first.'); return; }}
+  const form = new FormData();
+  form.append('file', input.files[0]);
+  try {{
+    const res = await fetchWithAuth('/api/vpn/upload', {{ method: 'POST', body: form }});
+    const data = await res.json();
+    if (!res.ok) {{ alert(data.error || 'Upload failed'); return; }}
+    applyVpnState(data);
+  }} catch (err) {{
+    alert('Upload failed: ' + err.message);
+  }}
+}}
+
+async function vpnConnect() {{
+  document.getElementById('vpnConnectBtn').disabled = true;
+  try {{
+    const res = await fetchWithAuth('/api/vpn/connect', {{ method: 'POST' }});
+    if (!res.ok) {{
+      const data = await res.json().catch(() => ({{}}));
+      alert(data.error || 'Connect failed');
+      document.getElementById('vpnConnectBtn').disabled = false;
+    }}
+  }} catch (err) {{
+    alert('Connect failed: ' + err.message);
+    document.getElementById('vpnConnectBtn').disabled = false;
+  }}
+}}
+
+async function vpnDisconnect() {{
+  try {{ await fetchWithAuth('/api/vpn/disconnect', {{ method: 'POST' }}); }} catch (_) {{}}
+}}
+
+function useVpnIpAsTarget() {{
+  const ip = document.getElementById('vpnTunIp').textContent.trim();
+  if (!ip || ip === '-') return;
+  switchTab('assess');
+  document.getElementById('targetInput').value = ip;
 }}
 
 // --- Allow Enter key to start ---------------------------------------------
@@ -2478,6 +2619,252 @@ def api_specs():
     except Exception as exc:
         return jsonify({"error": f"Could not generate specs: {exc}"}), 500
     return jsonify({"markdown": content, "generated_path": tmp_out})
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# HTB VPN (OpenVPN) - optional tab, independent of the assessment pipeline.
+#
+# Connecting a VPN needs root, so these three exact, fixed command lines are
+# run via `sudo -n` (never an interactive password prompt - if the sudoers
+# rule below is missing, this fails instantly with a clear error instead of
+# hanging). --script-security 0 is always forced on the openvpn invocation,
+# regardless of what the uploaded .ovpn file contains, since that file may
+# not always be one you wrote yourself (e.g. a fresh HTB download). See the
+# README's "HTB VPN tab" section for the one-time setup command.
+# ─────────────────────────────────────────────────────────────────────────────
+vpn_state = {
+    "status": "disconnected",   # disconnected | installing | connecting | connected | error
+    "message": "No HTB VPN config uploaded yet.",
+    "tun_ip": None,
+    "config_uploaded_at": None,
+    "updated_at": time.time(),
+}
+VPN_STATE_LOCK = threading.Lock()
+vpn_log_lines = []
+VPN_LOG_LOCK = threading.Lock()
+vpn_sse_subscribers = []
+_vpn_process = None
+
+
+def _vpn_push_log(line):
+    line = str(line).rstrip()
+    if not line:
+        return
+    with VPN_LOG_LOCK:
+        vpn_log_lines.append(line)
+        del vpn_log_lines[:-500]
+    with SSE_LOCK:
+        queues = list(vpn_sse_subscribers)
+    payload = json.dumps({"type": "log", "line": line})
+    for q in queues:
+        try:
+            q.put_nowait(payload)
+        except queue.Full:
+            pass
+
+
+def _vpn_set_state(**updates):
+    with VPN_STATE_LOCK:
+        vpn_state.update(updates)
+        vpn_state["updated_at"] = time.time()
+        snapshot = dict(vpn_state)
+    with SSE_LOCK:
+        queues = list(vpn_sse_subscribers)
+    payload = json.dumps({"type": "state", **snapshot})
+    for q in queues:
+        try:
+            q.put_nowait(payload)
+        except queue.Full:
+            pass
+    return snapshot
+
+
+def _ensure_openvpn_installed():
+    if os.path.isfile(OPENVPN_BIN) or shutil.which("openvpn"):
+        return True, None
+    _vpn_push_log("openvpn binary not found - installing via: sudo apt-get install -y openvpn")
+    _vpn_set_state(status="installing", message="openvpn not found; installing it now...")
+    try:
+        proc = subprocess.Popen(
+            ["sudo", "-n", "/usr/bin/apt-get", "install", "-y", "openvpn"],
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1,
+        )
+        for raw in proc.stdout:
+            _vpn_push_log(raw)
+        proc.wait(timeout=180)
+    except Exception as exc:
+        return False, f"Could not run apt-get install: {exc}"
+    if proc.returncode != 0 or not (os.path.isfile(OPENVPN_BIN) or shutil.which("openvpn")):
+        return False, (
+            f"Automatic install failed (exit {proc.returncode}). The sudoers rule for "
+            "apt-get may not be set up yet - see the README's HTB VPN section."
+        )
+    _vpn_push_log("openvpn installed successfully.")
+    return True, None
+
+
+def _vpn_monitor(process):
+    """Track openvpn's output and exit via a reader thread + poll loop
+    (not a blocking `for line in process.stdout`) - a grandchild process
+    that inherits the pipe could otherwise hold it open well past the
+    point where the monitored process itself has already exited."""
+    global _vpn_process
+    connected = False
+    reader_queue = queue.Queue()
+
+    def _reader():
+        try:
+            for raw in process.stdout:
+                reader_queue.put(raw)
+        finally:
+            reader_queue.put(None)
+
+    threading.Thread(target=_reader, daemon=True).start()
+
+    while True:
+        try:
+            raw = reader_queue.get(timeout=1)
+        except queue.Empty:
+            if process.poll() is not None:
+                break
+            continue
+        if raw is None:
+            break
+        _vpn_push_log(raw)
+        if "Initialization Sequence Completed" in raw:
+            connected = True
+            tun_ip = None
+            try:
+                result = subprocess.run(
+                    ["ip", "-4", "-o", "addr", "show", "tun0"],
+                    capture_output=True, text=True, timeout=5,
+                )
+                match = re.search(r"inet (\d+\.\d+\.\d+\.\d+)", result.stdout)
+                if match:
+                    tun_ip = match.group(1)
+            except Exception:
+                pass
+            _vpn_set_state(status="connected",
+                            message="Connected - copy the tun0 IP below into the Target field.",
+                            tun_ip=tun_ip)
+
+    with VPN_STATE_LOCK:
+        still_current = _vpn_process is process
+        if still_current:
+            _vpn_process = None
+    if still_current:
+        if connected:
+            _vpn_set_state(status="disconnected", message="VPN process exited.", tun_ip=None)
+        else:
+            _vpn_set_state(status="error",
+                            message="openvpn exited before connecting - check the log above.",
+                            tun_ip=None)
+
+
+@app.route("/api/vpn/upload", methods=["POST"])
+def api_vpn_upload():
+    file = request.files.get("file")
+    if not file or not file.filename:
+        return jsonify({"error": "No file uploaded."}), 400
+    data = file.read(MAX_VPN_CONFIG_BYTES + 1)
+    if len(data) > MAX_VPN_CONFIG_BYTES:
+        return jsonify({"error": f"File too large (max {MAX_VPN_CONFIG_BYTES} bytes)."}), 400
+    if not data.strip():
+        return jsonify({"error": "File is empty."}), 400
+    os.makedirs(VPN_DIR, exist_ok=True)
+    with open(VPN_CONFIG_PATH, "wb") as fh:
+        fh.write(data)
+    uploaded_name = safe_filename(file.filename)
+    _vpn_push_log(f"HTB config uploaded: {uploaded_name} ({len(data)} bytes) -> {VPN_CONFIG_PATH}")
+    snapshot = _vpn_set_state(message=f"Config uploaded ({uploaded_name}). Ready to connect.",
+                               config_uploaded_at=time.time())
+    snapshot["has_config"] = True
+    return jsonify(snapshot), 200
+
+
+@app.route("/api/vpn/status", methods=["GET"])
+def api_vpn_status():
+    with VPN_STATE_LOCK:
+        snapshot = dict(vpn_state)
+    snapshot["has_config"] = os.path.isfile(VPN_CONFIG_PATH)
+    snapshot["openvpn_installed"] = os.path.isfile(OPENVPN_BIN) or bool(shutil.which("openvpn"))
+    return jsonify(snapshot)
+
+
+@app.route("/api/vpn/stream", methods=["GET"])
+def api_vpn_stream():
+    q = queue.Queue(maxsize=200)
+    with SSE_LOCK:
+        vpn_sse_subscribers.append(q)
+    with VPN_LOG_LOCK:
+        backlog = list(vpn_log_lines[-100:])
+    with VPN_STATE_LOCK:
+        snapshot = dict(vpn_state)
+
+    def generate():
+        yield f"data: {json.dumps({'type': 'state', **snapshot})}\n\n"
+        for line in backlog:
+            yield f"data: {json.dumps({'type': 'log', 'line': line})}\n\n"
+        try:
+            while True:
+                try:
+                    payload = q.get(timeout=25)
+                    yield f"data: {payload}\n\n"
+                except queue.Empty:
+                    yield f"data: {json.dumps({'type': 'heartbeat'})}\n\n"
+        finally:
+            with SSE_LOCK:
+                try:
+                    vpn_sse_subscribers.remove(q)
+                except ValueError:
+                    pass
+
+    return Response(stream_with_context(generate()), mimetype="text/event-stream",
+                     headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+
+
+@app.route("/api/vpn/connect", methods=["POST"])
+def api_vpn_connect():
+    global _vpn_process
+    with VPN_STATE_LOCK:
+        already = _vpn_process is not None
+    if already:
+        return jsonify({"error": "Already connecting/connected. Disconnect first."}), 409
+    if not os.path.isfile(VPN_CONFIG_PATH):
+        return jsonify({"error": "No HTB config uploaded yet."}), 400
+
+    ok, err = _ensure_openvpn_installed()
+    if not ok:
+        _vpn_set_state(status="error", message=err)
+        return jsonify({"error": err}), 500
+
+    _vpn_set_state(status="connecting", message="Starting openvpn...", tun_ip=None)
+    _vpn_push_log(f"$ sudo -n {OPENVPN_BIN} --config {VPN_CONFIG_PATH} --script-security 0")
+    try:
+        process = subprocess.Popen(
+            ["sudo", "-n", OPENVPN_BIN, "--config", VPN_CONFIG_PATH, "--script-security", "0"],
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1,
+        )
+    except Exception as exc:
+        _vpn_set_state(status="error", message=f"Could not start openvpn: {exc}")
+        return jsonify({"error": str(exc)}), 500
+
+    with VPN_STATE_LOCK:
+        _vpn_process = process
+    threading.Thread(target=_vpn_monitor, args=(process,), daemon=True).start()
+    return jsonify({"status": "connecting"}), 202
+
+
+@app.route("/api/vpn/disconnect", methods=["POST"])
+def api_vpn_disconnect():
+    _vpn_push_log(f"$ sudo -n /usr/bin/pkill -f '{VPN_PKILL_PATTERN}'")
+    try:
+        subprocess.run(["sudo", "-n", "/usr/bin/pkill", "-f", VPN_PKILL_PATTERN],
+                        capture_output=True, text=True, timeout=10)
+    except Exception as exc:
+        return jsonify({"error": str(exc)}), 500
+    snapshot = _vpn_set_state(status="disconnected", message="Disconnected.", tun_ip=None)
+    return jsonify(snapshot), 200
 
 
 @app.route("/api/health", methods=["GET"])
