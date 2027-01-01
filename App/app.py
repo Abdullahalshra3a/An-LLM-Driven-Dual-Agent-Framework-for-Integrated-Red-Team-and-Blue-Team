@@ -21,7 +21,7 @@ Pipeline flow:
   STEP 1 -> bash run_one.sh <target> <out_dir> <model> <timeout>
             (lock, wipe, watchdog, hard timeout, evidence capture,
              meta.json/run.log - all written straight into out_dir)
-  STEP 2 -> python3 claude_log_to_json.py <out_dir>/run.log <out_dir>/findings.json
+  STEP 2 -> python3 claude_log_to_json.py <out_dir>/run.log <out_dir>/<run_name>_findings.json
   STEP 3 -> rsync JSON to SOC machine               (SOC_USER@SOC_HOST)
   STEP 4 -> ssh -T -> python3 run_soc.py on SOC     (generates DOCX)
   STEP 5 -> rsync DOCX back to pentest machine      (soc_report/ or your preferred location)
@@ -1230,7 +1230,13 @@ def local_job_artifacts(job_id, target):
     run_name = f"gui_{safe}_{short}"
     out_dir = os.path.join(RESULTS_ROOT, run_name)
     log_path = os.path.join(out_dir, "run.log")
-    json_path = os.path.join(out_dir, "findings.json")
+    # Run-specific name, not a bare "findings.json": run_soc.py derives its
+    # own run_id from this filename's stem, and uses that both to archive a
+    # copy under Soc Side/logs/intake/<run_id>.json (no collision handling
+    # there, unlike samples/processed/) and to label the report itself
+    # ("Run ID: ..."); a name shared by every GUI run silently overwrote the
+    # previous run's intake archive and left every report reading "findings".
+    json_path = os.path.join(out_dir, f"{run_name}_findings.json")
     report_filename = f"{run_name}_report.docx"
     local_report_path = os.path.join(REPORT_LOCAL_DIR, report_filename)
     remote_report_path = f"{SOC_REPORTS_DIR.rstrip('/')}/{report_filename}"
@@ -3017,7 +3023,7 @@ def _scan_runs():
             "start_utc": meta.get("start_utc"),
             "end_utc": meta.get("end_utc"),
             "elapsed_seconds": meta.get("elapsed_seconds"),
-            "has_findings": (entry / "findings.json").is_file(),
+            "has_findings": (entry / f"{name}_findings.json").is_file() or (entry / "findings.json").is_file(),
             "has_workspace": (entry / "workspace").is_dir(),
             "has_session": (entry / "session.json").is_file(),
         })
