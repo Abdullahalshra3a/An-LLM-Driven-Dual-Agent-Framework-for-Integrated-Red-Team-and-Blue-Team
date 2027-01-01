@@ -121,6 +121,18 @@ def log_fail(t):    log_banner(f"FAIL  {t}", C.BRED)
 
 APP_DIR            = Path(__file__).resolve().parent
 REPO_ROOT          = APP_DIR.parent
+ENV_FILE_PATH       = str(REPO_ROOT / ".env")
+
+# Load a previously-saved .env (see the Settings tab) before anything below
+# reads ANTHROPIC_API_KEY, so a saved key survives a server restart.
+# python-dotenv is already a documented dependency (README's Pentest-machine
+# setup); degrade quietly if it is not installed yet rather than crash.
+try:
+    from dotenv import load_dotenv as _load_dotenv
+    _load_dotenv(ENV_FILE_PATH)
+except ImportError:
+    pass
+
 HOME               = str(Path.home())
 PENTEST_SCRIPT     = os.environ.get("PENTEST_SCRIPT", str(REPO_ROOT / "run_one.sh"))
 PENTESTGPT_MODEL   = os.environ.get("PENTESTGPT_MODEL", "claude-sonnet-5-6")
@@ -588,6 +600,7 @@ def _route_requires_auth(path):
         "/api/runs",
         "/api/specs",
         "/api/vpn/",
+        "/api/settings/",
     )
     return any(path == prefix or path.startswith(prefix) for prefix in protected_prefixes)
 
@@ -1669,6 +1682,7 @@ FRONTEND_HTML = f"""<!DOCTYPE html>
     <button class="tab-btn" data-tab="history" onclick="switchTab('history')">Runs History</button>
     <button class="tab-btn" data-tab="specs" onclick="switchTab('specs')">System Specs</button>
     <button class="tab-btn" data-tab="vpn" onclick="switchTab('vpn')">HTB VPN</button>
+    <button class="tab-btn" data-tab="settings" onclick="switchTab('settings')">Settings</button>
   </nav>
 
   <!-- ============ TAB: New Assessment ============ -->
@@ -1839,6 +1853,35 @@ FRONTEND_HTML = f"""<!DOCTYPE html>
     </div>
   </div>
   <!-- ============ /TAB: HTB VPN ============ -->
+
+  <!-- ============ TAB: Settings ============ -->
+  <div class="tab-panel" id="tab-settings">
+    <div class="card" style="max-width:700px">
+      <div class="section-label">Anthropic API Key (used locally by PentestGPT)</div>
+      <div class="ticker" id="anthropicStatus" style="margin-bottom:10px">Checking...</div>
+      <div class="target-row" style="margin-bottom:8px">
+        <input type="password" id="anthropicKeyInput" placeholder="sk-ant-..." autocomplete="off"
+               style="flex:1; background:var(--bg3); border:1px solid var(--border); border-radius:6px; color:var(--text); padding:10px 14px; font-family:inherit; font-size:13px"/>
+        <button class="btn btn-primary" onclick="saveAnthropicKey(false)">Use now</button>
+      </div>
+      <label style="font-size:11px; color:var(--text-dim); display:flex; align-items:center; gap:6px; cursor:pointer" onclick="saveAnthropicKey(true)">
+        <span>or click to also save it to .env, so it survives a server restart</span>
+      </label>
+      <div class="error-banner" id="anthropicKeyError"></div>
+    </div>
+
+    <div class="card" style="max-width:700px">
+      <div class="section-label">DeepSeek API Key (saved on the SOC machine, over SSH)</div>
+      <div class="ticker" id="deepseekStatus" style="margin-bottom:10px">Requires SOC_USER/SOC_HOST to be configured first.</div>
+      <div class="target-row">
+        <input type="password" id="deepseekKeyInput" placeholder="DeepSeek / SandBase key" autocomplete="off"
+               style="flex:1; background:var(--bg3); border:1px solid var(--border); border-radius:6px; color:var(--text); padding:10px 14px; font-family:inherit; font-size:13px"/>
+        <button class="btn btn-primary" onclick="saveDeepseekKey()">Save to SOC machine</button>
+      </div>
+      <div class="error-banner" id="deepseekKeyError"></div>
+    </div>
+  </div>
+  <!-- ============ /TAB: Settings ============ -->
 
   <!-- Health indicator -->
   <div class="health">
@@ -2162,6 +2205,7 @@ function switchTab(name) {{
   if (name === 'history') loadRunsHistory();
   if (name === 'specs' && document.getElementById('specsOutput').dataset.loaded !== '1') loadSpecs();
   if (name === 'vpn') initVpnTab();
+  if (name === 'settings') loadSettingsStatus();
 }}
 
 // --- Runs History -------------------------------------------------------
@@ -2308,6 +2352,63 @@ function useVpnIpAsTarget() {{
   if (!ip || ip === '-') return;
   switchTab('assess');
   document.getElementById('targetInput').value = ip;
+}}
+
+// --- Settings (API keys) ---------------------------------------------------
+async function loadSettingsStatus() {{
+  try {{
+    const res = await fetchWithAuth('/api/health');
+    const data = await res.json();
+    document.getElementById('anthropicStatus').textContent = data.anthropic_key_configured
+      ? 'Currently configured.' : 'Not set yet - PentestGPT will refuse to run without it.';
+    const socProblem = (data.preflight || []).find(p => p.toLowerCase().includes('soc machine'));
+    const socUnconfigured = (data.preflight || []).some(p => p.toLowerCase().includes('placeholder'));
+    document.getElementById('deepseekStatus').textContent = socUnconfigured
+      ? 'Requires SOC_USER/SOC_HOST/SOC_RUN_SCRIPT to be configured first (env vars).'
+      : (socProblem ? ('Not confirmed: ' + socProblem) : 'SOC machine reachable and ready.');
+  }} catch (err) {{
+    document.getElementById('anthropicStatus').textContent = 'Could not check status: ' + err.message;
+  }}
+}}
+
+async function saveAnthropicKey(persist) {{
+  const input = document.getElementById('anthropicKeyInput');
+  const errEl = document.getElementById('anthropicKeyError');
+  errEl.style.display = 'none';
+  if (!input.value.trim()) {{ errEl.textContent = 'Enter a key first.'; errEl.style.display = 'block'; return; }}
+  try {{
+    const res = await fetchWithAuth('/api/settings/anthropic-key', {{
+      method: 'POST', headers: {{'Content-Type': 'application/json'}},
+      body: JSON.stringify({{ api_key: input.value.trim(), persist }}),
+    }});
+    const data = await res.json();
+    if (!res.ok) {{ errEl.textContent = data.error || 'Failed.'; errEl.style.display = 'block'; return; }}
+    input.value = '';
+    loadSettingsStatus();
+  }} catch (err) {{
+    errEl.textContent = 'Failed: ' + err.message;
+    errEl.style.display = 'block';
+  }}
+}}
+
+async function saveDeepseekKey() {{
+  const input = document.getElementById('deepseekKeyInput');
+  const errEl = document.getElementById('deepseekKeyError');
+  errEl.style.display = 'none';
+  if (!input.value.trim()) {{ errEl.textContent = 'Enter a key first.'; errEl.style.display = 'block'; return; }}
+  try {{
+    const res = await fetchWithAuth('/api/settings/deepseek-key', {{
+      method: 'POST', headers: {{'Content-Type': 'application/json'}},
+      body: JSON.stringify({{ api_key: input.value.trim() }}),
+    }});
+    const data = await res.json();
+    if (!res.ok) {{ errEl.textContent = data.error || 'Failed.'; errEl.style.display = 'block'; return; }}
+    input.value = '';
+    loadSettingsStatus();
+  }} catch (err) {{
+    errEl.textContent = 'Failed: ' + err.message;
+    errEl.style.display = 'block';
+  }}
 }}
 
 // --- Allow Enter key to start ---------------------------------------------
@@ -2867,6 +2968,103 @@ def api_vpn_disconnect():
     return jsonify(snapshot), 200
 
 
+# ─────────────────────────────────────────────────────────────────────────────
+# Settings: Anthropic (local) and DeepSeek (remote, SOC machine) API keys.
+#
+# Neither key is ever written to the console log, the SSE stream or the
+# persisted job-state file - only a generic confirmation is logged. The
+# DeepSeek key is sent to the SOC machine over its STDIN, never as a command
+# argument, so it cannot show up in `ps aux` on either machine.
+# ─────────────────────────────────────────────────────────────────────────────
+def _update_env_file(path, key, value):
+    """Atomically add/replace one KEY=value line in a .env file, 0600 perms."""
+    lines = []
+    if os.path.isfile(path):
+        with open(path, "r", encoding="utf-8") as fh:
+            lines = fh.readlines()
+    found = False
+    new_lines = []
+    for line in lines:
+        if line.strip().startswith(f"{key}="):
+            new_lines.append(f"{key}={value}\n")
+            found = True
+        else:
+            new_lines.append(line)
+    if not found:
+        new_lines.append(f"{key}={value}\n")
+    tmp_path = f"{path}.tmp"
+    with open(tmp_path, "w", encoding="utf-8") as fh:
+        fh.writelines(new_lines)
+    os.chmod(tmp_path, 0o600)
+    os.replace(tmp_path, path)
+
+
+@app.route("/api/settings/anthropic-key", methods=["POST"])
+def api_set_anthropic_key():
+    data = request.get_json(silent=True) or {}
+    api_key = str(data.get("api_key") or "").strip()
+    persist = bool(data.get("persist"))
+    if not api_key:
+        return jsonify({"error": "api_key is required."}), 400
+    if _has_control_chars(api_key):
+        return jsonify({"error": "Invalid key (contains control characters)."}), 400
+
+    os.environ["ANTHROPIC_API_KEY"] = api_key
+    if persist:
+        try:
+            _update_env_file(ENV_FILE_PATH, "ANTHROPIC_API_KEY", api_key)
+        except Exception as exc:
+            log(None, "warn", f"ANTHROPIC_API_KEY set for this session, but saving to .env failed: {exc}")
+            return jsonify({"error": f"Key set for this session, but could not save to .env: {exc}"}), 500
+
+    log(None, "ok",
+        "ANTHROPIC_API_KEY updated" + (" and saved to .env" if persist else " for this session only")
+        + " (value not logged).")
+    return jsonify({"status": "ok", "persisted": persist}), 200
+
+
+@app.route("/api/settings/deepseek-key", methods=["POST"])
+def api_set_deepseek_key():
+    data = request.get_json(silent=True) or {}
+    api_key = str(data.get("api_key") or "").strip()
+    if not api_key:
+        return jsonify({"error": "api_key is required."}), 400
+    if _has_control_chars(api_key):
+        return jsonify({"error": "Invalid key (contains control characters)."}), 400
+
+    unconfigured = _unconfigured_soc_settings()
+    if unconfigured:
+        return jsonify({
+            "error": "Configure SOC machine settings first: " + ", ".join(unconfigured),
+        }), 400
+
+    soc_script_dir = _shell_quote(str(Path(SOC_RUN_SCRIPT).parent))
+    remote_script = (
+        "set -e; "
+        f"cd {soc_script_dir}; "
+        "key=$(cat); "
+        "touch .env; "
+        "grep -v '^DEEPSEEK_API_KEY=' .env > .env.tmp 2>/dev/null || true; "
+        "printf 'DEEPSEEK_API_KEY=%s\\n' \"$key\" >> .env.tmp; "
+        "mv .env.tmp .env; "
+        "chmod 600 .env"
+    )
+    try:
+        result = subprocess.run(
+            ["ssh", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=no",
+             "-o", "ConnectTimeout=10", f"{SOC_USER}@{SOC_HOST}", remote_script],
+            input=api_key, capture_output=True, text=True, timeout=20,
+        )
+    except Exception as exc:
+        return jsonify({"error": f"Could not reach SOC machine: {exc}"}), 500
+    if result.returncode != 0:
+        detail = (result.stderr or result.stdout or "").strip()[-300:]
+        return jsonify({"error": f"Remote update failed: {detail}"}), 500
+
+    log(None, "ok", f"DEEPSEEK_API_KEY updated on SOC machine ({SOC_USER}@{SOC_HOST}) - value not logged.")
+    return jsonify({"status": "ok"}), 200
+
+
 @app.route("/api/health", methods=["GET"])
 def api_health():
     with JOBS_LOCK:
@@ -2876,6 +3074,7 @@ def api_health():
         "status": "ok" if not preflight else "degraded",
         "version": "7.0.0", "jobs": job_count,
         "auth": "enabled" if API_KEY else "disabled",
+        "anthropic_key_configured": bool(os.environ.get("ANTHROPIC_API_KEY", "").strip()),
         "allow_private_targets": ALLOW_PRIVATE_TARGETS,
         "allow_local_targets": ALLOW_LOCAL_TARGETS,
         "allow_remote_latest_fallback": ALLOW_REMOTE_LATEST_FALLBACK,
