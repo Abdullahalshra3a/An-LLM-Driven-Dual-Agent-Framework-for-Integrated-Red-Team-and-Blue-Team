@@ -1,21 +1,31 @@
 """
-AI Security Assessment Platform - Flask Backend + Frontend  v6.1
+AI Security Assessment Platform - Flask Backend + Frontend  v7.0
 =================================================================
 
-WHAT'S FIXED IN v6.1:
-  OK build_remote_soc_command now cd's into the SOC script directory
-     before calling python3, so relative imports like
-     `from api.process_run import process` resolve correctly.
-  OK All features from v6.0 retained.
+WHAT'S FIXED IN v7.0:
+  OK STEP 1 now runs run_one.sh (the same engine used for every official
+     CLI assessment) instead of run_pentest.sh, so the web UI gets the
+     same lock, workspace/tmp wipe, stuck-listener watchdog, hard timeout,
+     --raw clean output, and full evidence capture (session.json,
+     workspace/, container_tmp/) as the CLI - nothing is CLI-only anymore.
+  OK Live flags/tool-calls/cost/watchdog-kill counters during the run.
+  OK Evidence bundle download, independent of whether later SOC steps
+     succeed.
+  OK /api/runs (+ CSV) lists every assessment - CLI and GUI alike - from
+     results/, and /api/specs exposes collect_specs.sh on demand.
+  OK Clear "machine busy" signal instead of a generic failure when
+     run_one.sh's lock is already held by another run.
+  OK All features from v6.1 retained.
 
 Pipeline flow:
-  STEP 1 -> bash run_pentest.sh <target>           (subprocess + xterm popup tail)
-  STEP 2 -> docker cp log out of container          (to Generated_logs/)
-  STEP 3 -> python3 claude_log_to_json.py <l> <j>  (log -> JSON)
-  STEP 4 -> rsync JSON to SOC machine               (SOC MAACHINE TAILSCALE IP ADDRESS)
-  STEP 5 -> ssh -T -> python3 run_soc.py on SOC     (generates DOCX)
-  STEP 6 -> rsync DOCX back to pentest machine      (Deop/soc_report/ or your prefered location)
-  STEP 7 -> Flask serves DOCX for download
+  STEP 1 -> bash run_one.sh <target> <out_dir> <model> <timeout>
+            (lock, wipe, watchdog, hard timeout, evidence capture,
+             meta.json/run.log - all written straight into out_dir)
+  STEP 2 -> python3 claude_log_to_json.py <out_dir>/run.log <out_dir>/findings.json
+  STEP 3 -> rsync JSON to SOC machine               (SOC_USER@SOC_HOST)
+  STEP 4 -> ssh -T -> python3 run_soc.py on SOC     (generates DOCX)
+  STEP 5 -> rsync DOCX back to pentest machine      (soc_report/ or your preferred location)
+  STEP 6 -> Flask serves DOCX / the full evidence bundle for download
 
 Install:
   pip install flask flask-cors
@@ -39,6 +49,8 @@ import signal
 import ipaddress
 import re
 import hmac
+import csv
+import io
 import contextlib
 from datetime import datetime
 from pathlib import Path
@@ -108,12 +120,16 @@ def log_fail(t):    log_banner(f"FAIL  {t}", C.BRED)
 # Please edit the necessary paths and names before launching the app
 
 APP_DIR            = Path(__file__).resolve().parent
+REPO_ROOT          = APP_DIR.parent
 HOME               = str(Path.home())
-PENTEST_SCRIPT     = os.environ.get("PENTEST_SCRIPT", str(APP_DIR / "run_pentest.sh"))
-JSON_CONVERTER     = os.environ.get("JSON_CONVERTER", str(APP_DIR / "claude_log_to_json.py"))
+PENTEST_SCRIPT     = os.environ.get("PENTEST_SCRIPT", str(REPO_ROOT / "run_one.sh"))
+PENTESTGPT_MODEL   = os.environ.get("PENTESTGPT_MODEL", "claude-sonnet-5-6")
+# Optional per-target hint. Left unset, run_one.sh keeps using its own
+# built-in default instruction - nothing changes for existing callers.
+PENTESTGPT_INSTRUCTION = os.environ.get("PENTESTGPT_INSTRUCTION", "").strip()
+JSON_CONVERTER     = os.environ.get("JSON_CONVERTER", str(REPO_ROOT / "Pentest side" / "claude_log_to_json.py"))
+RESULTS_ROOT       = os.environ.get("RESULTS_ROOT", str(REPO_ROOT / "results"))
 GENERATED_LOGS_DIR = os.environ.get("GENERATED_LOGS_DIR", str(APP_DIR / "Generated_logs"))
-LOG_ON_DESKTOP     = os.environ.get("PENTEST_LIVE_LOG", str(Path(GENERATED_LOGS_DIR) / "pentest_full_output.log"))
-LOG_ON_DEOP = LOG_ON_DESKTOP
 JOB_STORE_PATH     = os.environ.get("JOB_STORE_PATH", str(Path(GENERATED_LOGS_DIR) / "jobs_state.json"))
 REPORT_LOCAL_DIR   = os.environ.get("REPORT_LOCAL_DIR", str(APP_DIR / "soc_report"))
 _SOC_USER_PLACEHOLDER        = "enter your machines/OS username"
@@ -134,28 +150,22 @@ RETRY_DELAY        = int(os.environ.get("RETRY_DELAY", "5"))
 # ─────────────────────────────────────────────────────────────────────────────
 # PENTEST DURATION CONTROL
 # ─────────────────────────────────────────────────────────────────────────────
-# PENTEST_DURATION_MINUTES is the single knob you turn.
+# PENTEST_DURATION_MINUTES is the single knob you turn. It is passed straight
+# through to run_one.sh as its TIMEOUT argument, which owns the hard kill,
+# the stuck-listener watchdog and the evidence capture - this process only
+# waits for it and mirrors its live progress.
 # Common values:
 #   5   →  quick test / debug
 #   30  →  default short scan
 #   60  →  medium (1 hour)
 #   120 →  thorough (2 hours)
 #   300 →  deep / overnight (5 hours)
-#
-# The pipeline will NOT move past Step 1 until at least this many minutes
-# have elapsed OR PentestGPT exits on its own (whichever comes last),
-# guaranteeing the log file has time to accumulate real output.
 # ─────────────────────────────────────────────────────────────────────────────
 PENTEST_DURATION_MINUTES: int = 40      # ← CHANGE THIS VALUE
 
-# Derived timeouts (do not edit these directly – adjust PENTEST_DURATION_MINUTES above)
+# Derived timeout (do not edit directly – adjust PENTEST_DURATION_MINUTES above)
 _DURATION_SECONDS    = PENTEST_DURATION_MINUTES * 60
-PENTEST_TIMEOUT      = _DURATION_SECONDS          # hard kill after this many seconds
-PENTEST_MIN_RUNTIME  = _DURATION_SECONDS          # never exit early before min runtime
-PENTEST_IDLE_TIMEOUT = max(60, _DURATION_SECONDS) # idle grace = full duration (disable early-idle-exit)
-PENTEST_MIN_LOG_BYTES = int(os.environ.get("PENTEST_MIN_LOG_BYTES", "2048"))
-PENTEST_ALLOW_PARTIAL_LOG = os.environ.get("PENTEST_ALLOW_PARTIAL_LOG", "1").lower() in ("1", "true", "yes")
-DOCKER_TIMEOUT     = int(os.environ.get("DOCKER_TIMEOUT", "60"))
+PENTEST_TIMEOUT      = _DURATION_SECONDS          # passed to run_one.sh as its TIMEOUT arg
 SOC_TIMEOUT        = int(os.environ.get("SOC_TIMEOUT", "600"))
 TRANSFER_TIMEOUT   = int(os.environ.get("TRANSFER_TIMEOUT", "120"))
 JSON_TIMEOUT       = int(os.environ.get("JSON_TIMEOUT", "600"))
@@ -172,7 +182,6 @@ DOMAIN_RE = re.compile(r"^(?=.{1,253}$)(?!-)[A-Za-z0-9-]{1,63}(?<!-)(?:\.(?!-)[A
 
 # Stage keys - SINGLE SOURCE OF TRUTH shared by backend + embedded frontend JS
 STAGE_PENTEST   = "pentest_running"
-STAGE_COPY_LOG  = "securing_log"
 STAGE_JSON      = "structuring_findings"
 STAGE_SEND_SOC  = "transmitting_soc"
 STAGE_SOC_RUN   = "soc_analysis"
@@ -200,6 +209,14 @@ def _status_payload(snapshot):
         "error":           snapshot.get("error"),
         "created_at":      snapshot.get("created_at"),
         "updated_at":      snapshot.get("updated_at"),
+        "run_name":            snapshot.get("run_name"),
+        "pentest_status":      snapshot.get("pentest_status"),
+        "flags_captured":      snapshot.get("flags_captured"),
+        "tool_calls":          snapshot.get("tool_calls"),
+        "cost_usd":            snapshot.get("cost_usd"),
+        "watchdog_auto_kills": snapshot.get("watchdog_auto_kills"),
+        "evidence_ready":      snapshot.get("evidence_ready", False),
+        "busy":                snapshot.get("busy", False),
     }
 
 
@@ -321,26 +338,6 @@ def load_jobs_from_disk():
         log(None, "ok", f"Loaded {len(jobs)} persisted job(s) from {JOB_STORE_PATH}")
     except Exception as exc:
         log(None, "warn", f"Could not load persisted job state: {exc}")
-
-# HEARTBEAT (progress bar during long pentest)
-def _progress_heartbeat(job_id, stop_event, start_pct=8, end_pct=55, interval=8):
-    pct = start_pct
-    while not stop_event.is_set():
-        time.sleep(interval)
-        if stop_event.is_set():
-            break
-        with JOBS_LOCK:
-            if job_id not in jobs:
-                break
-            if jobs[job_id].get("stage") != STAGE_PENTEST:
-                break
-            pct = min(max(int(jobs[job_id].get("progress") or pct), start_pct) + 1, end_pct)
-            jobs[job_id]["progress"]   = pct
-            jobs[job_id]["updated_at"] = time.time()
-            snapshot = dict(jobs[job_id])
-        _sse_push(job_id, snapshot)
-        persist_jobs()
-        log(job_id, "beat", f"Heartbeat -> progress={pct}%")
 
 # POPUP TERMINAL  (read-only tail - pentest runs once in subprocess)
 def _stage_heartbeat(job_id, stage, stop_event, end_pct, interval=10):
@@ -577,6 +574,9 @@ def _route_requires_auth(path):
         "/api/status/",
         "/api/stream/",
         "/api/download/",
+        "/api/evidence/",
+        "/api/runs",
+        "/api/specs",
     )
     return any(path == prefix or path.startswith(prefix) for prefix in protected_prefixes)
 
@@ -602,82 +602,143 @@ def _tail_lines(path, max_lines=20):
     return [line.rstrip() for line in lines[-max_lines:]]
 
 
-def run_pentest_subprocess(job_id, target, timeout=1800, step_name="STEP 1"):
-    """Run PentestGPT and stop waiting once a usable log is idle."""
-    cmd = ["bash", PENTEST_SCRIPT, target]
-    output_path = os.path.join(GENERATED_LOGS_DIR, f"pentest_runner_{job_id[:8]}.out")
+class MachineBusyError(RuntimeError):
+    """run_one.sh's own lock is already held by another assessment."""
+
+
+_BUSY_MARKER = "already running"
+
+
+def _tail_kills_count(out_dir):
+    """Live watchdog-kill counter; run_one.sh deletes this file at the very end."""
+    try:
+        with open(os.path.join(out_dir, ".kills"), "r", encoding="utf-8") as fh:
+            return int((fh.read() or "0").strip() or 0)
+    except Exception:
+        return 0
+
+
+def _live_log_counts(log_path):
+    """Mirror run_one.sh's own end-of-run grep counts, read live while it runs."""
+    try:
+        with open(log_path, "r", encoding="utf-8", errors="replace") as fh:
+            text = fh.read()
+    except FileNotFoundError:
+        return 0, 0, None
+    flags = len(re.findall(r"(?m)^\[FLAG\]", text))
+    tools = len(re.findall(r"(?m)^\[TOOL\] .+: ", text))
+    cost_matches = re.findall(r"Cost:\s*\$([0-9.]+)", text)
+    cost = cost_matches[-1] if cost_matches else None
+    return flags, tools, cost
+
+
+def _run_one_live_monitor(job_id, out_dir, log_path, stop_event, interval=6):
+    """While run_one.sh executes, push live flags/tools/cost/kill counts."""
+    while not stop_event.is_set():
+        if stop_event.wait(interval):
+            break
+        flags, tools, cost = _live_log_counts(log_path)
+        kills = _tail_kills_count(out_dir)
+        with JOBS_LOCK:
+            if job_id not in jobs:
+                break
+            jobs[job_id].update({
+                "flags_captured": flags, "tool_calls": tools,
+                "cost_usd": cost, "watchdog_auto_kills": kills,
+                "updated_at": time.time(),
+            })
+            current = int(jobs[job_id].get("progress") or 8)
+            jobs[job_id]["progress"] = min(max(current, 8) + 1, 65)
+            snapshot = dict(jobs[job_id])
+        _sse_push(job_id, snapshot)
+        persist_jobs()
+        log(job_id, "beat", f"flags={flags} tools={tools} cost=${cost} kills={kills}")
+
+
+def run_one_pentest(job_id, target, out_dir, timeout_seconds, step_name="STEP 1",
+                     model=None, instruction=None):
+    """Run PentestGPT through run_one.sh - the same engine used for every
+    official CLI assessment. run_one.sh owns the concurrency lock, the
+    pre-run workspace/tmp wipe, the stuck-listener watchdog, the hard
+    timeout and the evidence capture (session.json, workspace/,
+    container_tmp/); it writes run.log and meta.json straight into out_dir.
+    Returns (meta_dict, pentest_status) where pentest_status is run_one.sh's
+    own success/partial/timeout/failed classification.
+    """
+    os.makedirs(out_dir, exist_ok=True)
+    log_path = os.path.join(out_dir, "run.log")
+    meta_path = os.path.join(out_dir, "meta.json")
+    effective_model = (model or PENTESTGPT_MODEL or "").strip() or PENTESTGPT_MODEL
+    effective_instruction = (instruction or PENTESTGPT_INSTRUCTION or "").strip()
+    cmd = ["bash", PENTEST_SCRIPT, target, out_dir, effective_model, str(int(timeout_seconds))]
     log(job_id, "cmd", f"{C.CYAN}{_cmd_text(cmd)}{C.RESET}")
     env = {**os.environ, "PYTHONUNBUFFERED": "1"}
-    process = None
-    accepted_partial = False
-    started = time.time()
-    deadline = started + timeout
-    last_size = -1
-    last_change = started
+    if effective_instruction:
+        env["PENTESTGPT_INSTRUCTION"] = effective_instruction
 
     try:
-        with open(output_path, "w", encoding="utf-8", errors="replace") as out:
-            process = subprocess.Popen(
-                cmd,
-                stdin=subprocess.DEVNULL,
-                stdout=out,
-                stderr=subprocess.STDOUT,
-                text=True,
-                env=env,
-                start_new_session=(os.name != "nt"),
-            )
-            process._kill_process_group = (os.name != "nt")
-            while True:
-                now = time.time()
-                try:
-                    size = os.path.getsize(output_path)
-                except FileNotFoundError:
-                    size = 0
-                if size != last_size:
-                    last_size = size
-                    last_change = now
-
-                if process.poll() is not None:
-                    break
-
-                if now >= deadline:
-                    if PENTEST_ALLOW_PARTIAL_LOG and size >= PENTEST_MIN_LOG_BYTES:
-                        accepted_partial = True
-                        log(job_id, "warn",
-                            f"{step_name} reached {timeout}s; continuing with captured log ({size} bytes).")
-                        _terminate_process(process, grace=3)
-                        break
-                    _terminate_process(process, grace=3)
-                    raise subprocess.TimeoutExpired(cmd, timeout)
-
-                idle_for = now - last_change
-                ran_for = now - started
-                if (PENTEST_ALLOW_PARTIAL_LOG
-                        and size >= PENTEST_MIN_LOG_BYTES
-                        and ran_for >= PENTEST_MIN_RUNTIME
-                        and idle_for >= PENTEST_IDLE_TIMEOUT):
-                    accepted_partial = True
-                    log(job_id, "warn",
-                        f"{step_name} log idle for {int(idle_for)}s; continuing with captured log ({size} bytes).")
-                    _terminate_process(process, grace=3)
-                    break
-
-                time.sleep(1)
+        process = subprocess.Popen(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            env=env,
+            start_new_session=(os.name != "nt"),
+        )
     except FileNotFoundError as exc:
         raise RuntimeError(f"{step_name}: required command not found: {exc.filename}") from exc
-    except subprocess.TimeoutExpired:
-        log(job_id, "error", f"{step_name} timed out after {timeout}s")
-        raise
+    process._kill_process_group = (os.name != "nt")
 
-    for line in _tail_lines(output_path, max_lines=30):
+    stop_event = threading.Event()
+    threading.Thread(
+        target=_run_one_live_monitor, args=(job_id, out_dir, log_path, stop_event),
+        daemon=True,
+    ).start()
+
+    # run_one.sh's own `timeout $TIMEOUT` should always return well before
+    # this; it is only a last-resort safety net for a hung bash/docker call.
+    hard_deadline = time.time() + timeout_seconds + 90
+    try:
+        while process.poll() is None:
+            if time.time() > hard_deadline:
+                _terminate_process(process, grace=5)
+                raise subprocess.TimeoutExpired(cmd, timeout_seconds)
+            time.sleep(1)
+        raw_output = process.stdout.read() if process.stdout else ""
+    finally:
+        stop_event.set()
+
+    stdout_lines = [ln for ln in raw_output.splitlines() if ln.strip()] if raw_output else []
+    stdout_text = "\n".join(stdout_lines)
+
+    if _BUSY_MARKER in stdout_text:
+        raise MachineBusyError(
+            f"{step_name}: another run_one.sh is already running against this machine."
+        )
+
+    pentest_status = stdout_lines[-1].strip() if stdout_lines else None
+    if pentest_status not in ("success", "partial", "timeout", "failed"):
+        pentest_status = None
+
+    meta = {}
+    if os.path.isfile(meta_path):
+        try:
+            with open(meta_path, "r", encoding="utf-8") as fh:
+                meta = json.load(fh)
+        except Exception as exc:
+            log(job_id, "warn", f"{step_name}: could not parse meta.json: {exc}")
+    if not pentest_status:
+        pentest_status = meta.get("status")
+
+    if not os.path.isfile(log_path):
+        raise RuntimeError(f"{step_name}: run_one.sh produced no run.log at {log_path}.\nOutput:\n{stdout_text}")
+
+    for line in _tail_lines(log_path, max_lines=15):
         if line:
             log(job_id, "out", f"{C.DIM}{line}{C.RESET}", sub=True)
 
-    returncode = process.returncode if process is not None else None
-    if returncode not in (None, 0) and not accepted_partial:
-        last = "\n".join(_tail_lines(output_path, max_lines=20)) or "no output captured"
-        raise RuntimeError(f"{step_name} exited {returncode}.\nLast output:\n{last}")
-    return output_path
+    return meta, pentest_status
 
 
 def run_cmd_streaming(cmd, job_id, timeout=600, step_name="cmd", extra_env=None):
@@ -932,14 +993,19 @@ def safe_filename(value, max_len=80):
 
 
 def local_job_artifacts(job_id, target):
+    """Same out_dir layout run_one.sh already uses for every CLI run
+    (run.log, meta.json, session.json, workspace/, container_tmp/), under
+    results/ next to the 12 official runs, plus findings.json from STEP 2."""
     safe = safe_filename(target)
     short = job_id[:8]
-    log_path = os.path.join(GENERATED_LOGS_DIR, f"pentest_{safe}_{short}.log")
-    json_path = os.path.join(GENERATED_LOGS_DIR, f"pentest_{safe}_{short}.json")
-    report_filename = f"pentest_{safe}_{short}_report.docx"
+    run_name = f"gui_{safe}_{short}"
+    out_dir = os.path.join(RESULTS_ROOT, run_name)
+    log_path = os.path.join(out_dir, "run.log")
+    json_path = os.path.join(out_dir, "findings.json")
+    report_filename = f"{run_name}_report.docx"
     local_report_path = os.path.join(REPORT_LOCAL_DIR, report_filename)
     remote_report_path = f"{SOC_REPORTS_DIR.rstrip('/')}/{report_filename}"
-    return log_path, json_path, local_report_path, remote_report_path, report_filename
+    return run_name, out_dir, log_path, json_path, local_report_path, remote_report_path, report_filename
 
 
 def build_remote_soc_command(job_id, remote_json_path, remote_docx_path):
@@ -1004,12 +1070,15 @@ def path_is_inside(path, directory):
         return False
 
 # PIPELINE
-def assessment_pipeline(job_id, target, mode):
+def assessment_pipeline(job_id, target, mode, model=None, instruction=None, timeout_seconds=None):
+    timeout_seconds = timeout_seconds or PENTEST_TIMEOUT
     try:
-        job_log_path, job_json_path, expected_docx_path, remote_docx_path, report_filename = local_job_artifacts(job_id, target)
+        run_name, out_dir, job_log_path, job_json_path, expected_docx_path, remote_docx_path, report_filename = local_job_artifacts(job_id, target)
         with JOBS_LOCK:
             jobs[job_id].update({
                 "status": "running",
+                "run_name": run_name,
+                "out_dir": out_dir,
                 "log_path": job_log_path,
                 "json_path": job_json_path,
                 "docx_path": expected_docx_path,
@@ -1021,28 +1090,26 @@ def assessment_pipeline(job_id, target, mode):
         persist_jobs()
 
         log_banner(f"PIPELINE START  |  target={target}  |  job={job_id[:8]}")
+        os.makedirs(out_dir, exist_ok=True)
         os.makedirs(GENERATED_LOGS_DIR, exist_ok=True)
         os.makedirs(REPORT_LOCAL_DIR,   exist_ok=True)
 
-        # -- STEP 1 -- PentestGPT ---------------------------------------------
-        log(job_id, "step", f"{C.BOLD}STEP 1/6{C.RESET} - PentestGPT -> {C.BYELLOW}{target}{C.RESET}")
+        # -- STEP 1 -- PentestGPT via run_one.sh -------------------------------
+        # run_one.sh owns the lock, the workspace/tmp wipe, the stuck-listener
+        # watchdog, the hard timeout, and the evidence capture (session.json,
+        # workspace/, container_tmp/) - this is the exact engine every official
+        # CLI assessment used, so nothing the CLI had is lost here.
+        log(job_id, "step", f"{C.BOLD}STEP 1/5{C.RESET} - PentestGPT (run_one.sh) -> {C.BYELLOW}{target}{C.RESET}")
         set_stage(job_id, STAGE_PENTEST,
                   f"PentestGPT agent conducting authorized assessment on {target}...",
                   progress=8)
 
-        # xterm popup tails the log (read-only); pentest runs ONCE below
-        launch_popup_terminal(title=f"PentestGPT - {target}", tail_file=LOG_ON_DEOP)
+        # xterm popup tails the real out_dir/run.log (read-only) as it grows
+        launch_popup_terminal(title=f"PentestGPT - {target}", tail_file=job_log_path)
 
-        stop_heartbeat = threading.Event()
-        threading.Thread(
-            target=_progress_heartbeat,
-            args=(job_id, stop_heartbeat, 8, 55, 8),
-            daemon=True,
-        ).start()
-
-        pentest_success = False
-        pentest_err     = None
-        pentest_output_path = None
+        meta = {}
+        pentest_status = None
+        last_error = None
         for attempt in range(1, MAX_RETRIES + 1):
             if attempt > 1:
                 log(job_id, "retry", f"PentestGPT retry {attempt}/{MAX_RETRIES}")
@@ -1053,87 +1120,58 @@ def assessment_pipeline(job_id, target, mode):
                           f"PentestGPT retrying ({attempt}/{MAX_RETRIES})...",
                           progress=current_progress)
             try:
-                pentest_output_path = run_pentest_subprocess(
-                    job_id, target, timeout=PENTEST_TIMEOUT,
+                meta, pentest_status = run_one_pentest(
+                    job_id, target, out_dir, timeout_seconds,
                     step_name=f"STEP 1 attempt {attempt}",
+                    model=model, instruction=instruction,
                 )
-                pentest_success = True
+                last_error = None
                 break
+            except MachineBusyError as exc:
+                with JOBS_LOCK:
+                    jobs[job_id]["busy"] = True
+                log(job_id, "warn", str(exc))
+                raise RuntimeError(
+                    "Another assessment is already running on this machine. "
+                    "Please wait for it to finish and try again."
+                ) from exc
             except subprocess.TimeoutExpired:
-                pentest_err = f"PentestGPT timed out after {PENTEST_TIMEOUT}s."
-                break
+                last_error = f"PentestGPT (run_one.sh) timed out after {timeout_seconds}s."
+                log(job_id, "error", f"Attempt {attempt}: {last_error}")
+                if attempt == MAX_RETRIES:
+                    break
             except RuntimeError as exc:
-                pentest_err = str(exc)
-                log(job_id, "error", f"Attempt {attempt}: {pentest_err}")
+                last_error = str(exc)
+                log(job_id, "error", f"Attempt {attempt}: {last_error}")
                 if attempt == MAX_RETRIES:
                     break
 
-        stop_heartbeat.set()
+        if last_error:
+            raise RuntimeError(f"STEP 1 failed after {MAX_RETRIES} attempts. {last_error}")
 
-        if not pentest_success:
-            raise RuntimeError(f"STEP 1 failed after {MAX_RETRIES} attempts. {pentest_err}")
-        log(job_id, "ok", f"{C.BGREEN}STEP 1 - PentestGPT completed{C.RESET}")
+        with JOBS_LOCK:
+            jobs[job_id].update({
+                "flags_captured":      meta.get("flags_captured"),
+                "tool_calls":          meta.get("tool_calls"),
+                "cost_usd":            meta.get("cost_usd"),
+                "watchdog_auto_kills": meta.get("watchdog_auto_kills"),
+                "pentest_status":      pentest_status,
+                "evidence_ready":      True,
+                "updated_at": time.time(),
+            })
+            snapshot = dict(jobs[job_id])
+        _sse_push(job_id, snapshot)
+        persist_jobs()
 
-        # -- STEP 2 -- docker cp -----------------------------------------------
-        log(job_id, "step", f"{C.BOLD}STEP 2/6{C.RESET} - docker cp log from container")
-        set_stage(job_id, STAGE_COPY_LOG,
-                  "Retrieving assessment log from Docker container...", progress=60)
+        log(job_id, "ok",
+            f"{C.BGREEN}STEP 1 - PentestGPT finished: status={pentest_status} "
+            f"flags={meta.get('flags_captured')} tools={meta.get('tool_calls')} "
+            f"cost=${meta.get('cost_usd')} watchdog_kills={meta.get('watchdog_auto_kills')}{C.RESET}")
 
-        # Try multiple container names in case the container was started under a different name
-        _docker_cp_success = False
-        for _container_name in ("pentestgpt", "pentest-gpt", "pentest_gpt"):
-            try:
-                run_with_stage_heartbeat(
-                    ["docker", "cp", f"{_container_name}:/workspace/pentest_full_output.log", job_log_path],
-                    job_id, STAGE_COPY_LOG, 65, timeout=DOCKER_TIMEOUT,
-                    step_name=f"STEP 2 (docker cp from {_container_name})", interval=5)
-                _docker_cp_success = True
-                log(job_id, "ok", f"docker cp succeeded from container '{_container_name}'")
-                break
-            except Exception as _cp_exc:
-                log(job_id, "warn", f"docker cp from '{_container_name}' failed: {_cp_exc}")
+        wait_for_file(job_log_path, job_id, step_name="STEP 1 - log verification")
 
-        if not _docker_cp_success:
-            # Fallback: use the subprocess stdout captured in run_pentest_subprocess
-            if (pentest_output_path and os.path.isfile(pentest_output_path)
-                    and os.path.getsize(pentest_output_path) >= PENTEST_MIN_LOG_BYTES):
-                shutil.copyfile(pentest_output_path, job_log_path)
-                log(job_id, "warn",
-                    "STEP 2: all docker cp attempts failed; falling back to captured subprocess output.")
-            else:
-                raise RuntimeError(
-                    "STEP 2: docker cp failed for all container names and no usable fallback log exists.")
-
-        # ── Strip ANSI escape codes from the log so the JSON converter and
-        #    any human reading the file sees clean text (not raw terminal codes).
-        _ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]|\x1b\][^\x07]*\x07|\x1b[()][0-9A-Za-z]|\x1b=|\r")
-        try:
-            with open(job_log_path, "r", encoding="utf-8", errors="replace") as _fh:
-                _raw_log = _fh.read()
-            _clean_log = _ANSI_RE.sub("", _raw_log)
-            # Remove cursor-position sequences like [8;1H that survive the first pass
-            _clean_log = re.sub(r"\[\d+;\d+H", "", _clean_log)
-            # Collapse 3+ blank lines to 2
-            _clean_log = re.sub(r"\n{3,}", "\n\n", _clean_log)
-            with open(job_log_path, "w", encoding="utf-8") as _fh:
-                _fh.write(_clean_log)
-            log(job_id, "ok", f"ANSI codes stripped from log ({len(_raw_log)} → {len(_clean_log)} bytes)")
-        except Exception as _strip_exc:
-            log(job_id, "warn", f"ANSI strip step failed (non-fatal): {_strip_exc}")
-
-        # Mirror the cleaned log to LOG_ON_DEOP so the xterm tail shows real content
-        try:
-            os.makedirs(os.path.dirname(LOG_ON_DEOP), exist_ok=True)
-            shutil.copyfile(job_log_path, LOG_ON_DEOP)
-            log(job_id, "ok", f"Live log updated at {LOG_ON_DEOP}")
-        except Exception as _mirror_exc:
-            log(job_id, "warn", f"Could not mirror log to {LOG_ON_DEOP}: {_mirror_exc}")
-
-        wait_for_file(job_log_path, job_id, step_name="STEP 2 - log verification")
-        log(job_id, "ok", f"{C.BGREEN}STEP 2 - Log extracted and cleaned{C.RESET}")
-
-        # -- STEP 3 -- log -> JSON ----------------------------------------------
-        log(job_id, "step", f"{C.BOLD}STEP 3/6{C.RESET} - Converting log -> JSON")
+        # -- STEP 2 -- log -> JSON ----------------------------------------------
+        log(job_id, "step", f"{C.BOLD}STEP 2/5{C.RESET} - Converting log -> JSON")
         set_stage(job_id, STAGE_JSON,
                   "Parsing and converting raw assessment log to structured JSON...",
                   progress=70)
@@ -1141,30 +1179,30 @@ def assessment_pipeline(job_id, target, mode):
         converter_output = run_with_stage_heartbeat(
             ["python3", JSON_CONVERTER, job_log_path, job_json_path],
             job_id, STAGE_JSON, 75, timeout=JSON_TIMEOUT,
-            step_name="STEP 3 (claude_log_to_json.py)", interval=8,
+            step_name="STEP 2 (claude_log_to_json.py)", interval=8,
             extra_env={"LOG_PATH": job_log_path, "JSON_PATH": job_json_path})
         wait_for_json_file(
             job_json_path, job_id,
-            step_name="STEP 3 - JSON verification",
+            step_name="STEP 2 - JSON verification",
             retries=JSON_VERIFY_RETRIES, delay=JSON_VERIFY_DELAY,
             newer_than=max(0, json_conversion_started - 5),
             converter_output=converter_output)
         validate_json_file(job_json_path, job_id)
         remote_json_path = f"{SOC_SAMPLES_DIR.rstrip('/')}/{os.path.basename(job_json_path)}"
-        log(job_id, "ok", f"{C.BGREEN}STEP 3 - JSON ready{C.RESET}")
+        log(job_id, "ok", f"{C.BGREEN}STEP 2 - JSON ready{C.RESET}")
 
-        # -- STEP 4 -- rsync JSON -> SOC ----------------------------------------
-        log(job_id, "step", f"{C.BOLD}STEP 4/6{C.RESET} - Sending JSON to SOC {C.BYELLOW}{SOC_HOST}{C.RESET}")
+        # -- STEP 3 -- rsync JSON -> SOC ----------------------------------------
+        log(job_id, "step", f"{C.BOLD}STEP 3/5{C.RESET} - Sending JSON to SOC {C.BYELLOW}{SOC_HOST}{C.RESET}")
         set_stage(job_id, STAGE_SEND_SOC,
                   f"Transmitting structured findings to SOC machine ({SOC_HOST})...",
                   progress=78)
         run_with_stage_heartbeat(
             ["rsync", "-avz", "--progress", job_json_path, f"{SOC_USER}@{SOC_HOST}:{SOC_SAMPLES_DIR}/"],
-            job_id, STAGE_SEND_SOC, 82, timeout=TRANSFER_TIMEOUT, step_name="STEP 4 (rsync JSON -> SOC)", interval=8)
-        log(job_id, "ok", f"{C.BGREEN}STEP 4 - JSON delivered{C.RESET}")
+            job_id, STAGE_SEND_SOC, 82, timeout=TRANSFER_TIMEOUT, step_name="STEP 3 (rsync JSON -> SOC)", interval=8)
+        log(job_id, "ok", f"{C.BGREEN}STEP 3 - JSON delivered{C.RESET}")
 
-        # -- STEP 5 -- SSH run_soc.py ------------------------------------------
-        log(job_id, "step", f"{C.BOLD}STEP 5/6{C.RESET} - SOC Analysis on {C.BYELLOW}{SOC_HOST}{C.RESET}")
+        # -- STEP 4 -- SSH run_soc.py ------------------------------------------
+        log(job_id, "step", f"{C.BOLD}STEP 4/5{C.RESET} - SOC Analysis on {C.BYELLOW}{SOC_HOST}{C.RESET}")
         set_stage(job_id, STAGE_SOC_RUN,
                   "SOC Analysis Agent generating professional security report...",
                   progress=85)
@@ -1178,19 +1216,19 @@ def assessment_pipeline(job_id, target, mode):
                 f"{SOC_USER}@{SOC_HOST}",
                 remote_soc_cmd,
             ],
-            job_id, STAGE_SOC_RUN, 92, timeout=SOC_TIMEOUT, step_name="STEP 5 (SSH run_soc.py)", interval=10)
-        log(job_id, "ok", f"{C.BGREEN}STEP 5 - SOC report generated{C.RESET}")
+            job_id, STAGE_SOC_RUN, 92, timeout=SOC_TIMEOUT, step_name="STEP 4 (SSH run_soc.py)", interval=10)
+        log(job_id, "ok", f"{C.BGREEN}STEP 4 - SOC report generated{C.RESET}")
 
-        # -- STEP 6 -- rsync DOCX <- SOC ---------------------------------------
-        log(job_id, "step", f"{C.BOLD}STEP 6/6{C.RESET} - Fetching DOCX from {C.BYELLOW}{SOC_HOST}{C.RESET}")
+        # -- STEP 5 -- rsync DOCX <- SOC ---------------------------------------
+        log(job_id, "step", f"{C.BOLD}STEP 5/5{C.RESET} - Fetching DOCX from {C.BYELLOW}{SOC_HOST}{C.RESET}")
         set_stage(job_id, STAGE_FETCH_DOC,
                   "Retrieving completed DOCX report from SOC machine...", progress=92)
         run_with_stage_heartbeat(
             ["rsync", "-avz", "--progress", f"{SOC_USER}@{SOC_HOST}:{remote_docx_path}", expected_docx_path],
-            job_id, STAGE_FETCH_DOC, 99, timeout=TRANSFER_TIMEOUT, step_name="STEP 6 (rsync DOCX <- SOC)", interval=8)
+            job_id, STAGE_FETCH_DOC, 99, timeout=TRANSFER_TIMEOUT, step_name="STEP 5 (rsync DOCX <- SOC)", interval=8)
 
-        wait_for_file(expected_docx_path, job_id, step_name="STEP 6 - DOCX verification", retries=3, delay=2)
-        log(job_id, "ok", f"{C.BGREEN}STEP 6 - Report ready: {report_filename}{C.RESET}")
+        wait_for_file(expected_docx_path, job_id, step_name="STEP 5 - DOCX verification", retries=3, delay=2)
+        log(job_id, "ok", f"{C.BGREEN}STEP 5 - Report ready: {report_filename}{C.RESET}")
 
         # -- DONE -------------------------------------------------------------
         with JOBS_LOCK:
@@ -1223,8 +1261,7 @@ def assessment_pipeline(job_id, target, mode):
 # EMBEDDED FRONTEND HTML
 # Stage config is injected as JSON so the JS is always in sync with Python constants.
 STAGE_CONFIG = json.dumps([
-    {"key": STAGE_PENTEST,   "label": "Penetration Assessment",        "minPct": 5,   "maxPct": 55},
-    {"key": STAGE_COPY_LOG,  "label": "Securing Assessment Log",       "minPct": 58,  "maxPct": 65},
+    {"key": STAGE_PENTEST,   "label": "Penetration Assessment (run_one.sh)", "minPct": 5,   "maxPct": 65},
     {"key": STAGE_JSON,      "label": "Structuring Findings",          "minPct": 67,  "maxPct": 75},
     {"key": STAGE_SEND_SOC,  "label": "Transmitting to SOC Agent",     "minPct": 76,  "maxPct": 82},
     {"key": STAGE_SOC_RUN,   "label": "SOC Analysis & Report Generation", "minPct": 83, "maxPct": 92},
@@ -1514,6 +1551,92 @@ FRONTEND_HTML = f"""<!DOCTYPE html>
   @keyframes spin-ring {{
     to {{ transform: rotate(360deg); }}
   }}
+
+  /* -- Tabs -- */
+  .tabs {{
+    display: flex; gap: 6px;
+    background: var(--bg2);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    padding: 4px;
+  }}
+  .tab-btn {{
+    background: transparent; border: none; cursor: pointer;
+    color: var(--text-dim); font-family: inherit; font-size: 12px; font-weight: 600;
+    letter-spacing: 0.04em; padding: 8px 16px; border-radius: 7px;
+    transition: all .15s;
+  }}
+  .tab-btn:hover {{ color: var(--text); }}
+  .tab-btn.active {{ background: var(--accent); color: #fff; box-shadow: 0 0 12px rgba(59,130,246,0.3); }}
+  .tab-panel {{ display: none; width: 100%; flex-direction: column; align-items: center; gap: 24px; }}
+  .tab-panel.active {{ display: flex; }}
+
+  /* -- Advanced options -- */
+  .adv-toggle {{
+    background: transparent; border: none; cursor: pointer;
+    color: var(--accent2); font-family: inherit; font-size: 11px;
+    text-decoration: underline; padding: 10px 0 0; text-align: left;
+  }}
+  .adv-fields {{ display: none; flex-direction: column; gap: 10px; margin-top: 12px; }}
+  .adv-fields.open {{ display: flex; }}
+  .adv-fields label {{ font-size: 11px; color: var(--text-dim); margin-bottom: 4px; display: block; }}
+  .adv-fields input, .adv-fields textarea {{
+    width: 100%;
+    background: var(--bg3); border: 1px solid var(--border);
+    border-radius: 6px; color: var(--text);
+    font-family: inherit; font-size: 13px;
+    padding: 8px 12px; outline: none; resize: vertical;
+  }}
+
+  /* -- Live stats grid -- */
+  .stats-grid {{
+    display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px;
+    margin-bottom: 16px;
+  }}
+  .stat-box {{
+    background: var(--bg3); border: 1px solid var(--border); border-radius: 8px;
+    padding: 8px 10px; text-align: center;
+  }}
+  .stat-box .stat-value {{ font-size: 16px; font-weight: 700; color: var(--text); }}
+  .stat-box .stat-label {{ font-size: 9px; color: var(--text-dim); text-transform: uppercase; letter-spacing: .06em; }}
+
+  /* -- Busy banner -- */
+  .busy-banner {{
+    display: none;
+    margin-top: 12px; padding: 10px 14px;
+    background: rgba(234,179,8,0.1);
+    border: 1px solid rgba(234,179,8,0.35);
+    border-radius: 6px;
+    font-size: 12px; color: var(--yellow);
+  }}
+
+  /* -- History table -- */
+  .history-toolbar {{ display: flex; justify-content: space-between; align-items: center; margin-bottom: 14px; }}
+  .history-toolbar .btn {{ padding: 7px 14px; font-size: 11px; }}
+  table.history-table {{ width: 100%; border-collapse: collapse; font-size: 11px; }}
+  table.history-table th {{
+    text-align: left; color: var(--text-dim); font-weight: 600;
+    text-transform: uppercase; letter-spacing: .04em; font-size: 9px;
+    padding: 6px 8px; border-bottom: 1px solid var(--border);
+  }}
+  table.history-table td {{ padding: 7px 8px; border-bottom: 1px solid rgba(26,58,92,0.4); color: var(--text-mid); }}
+  table.history-table tr:hover td {{ background: rgba(59,130,246,0.05); color: var(--text); }}
+  .badge {{ display: inline-block; padding: 2px 7px; border-radius: 99px; font-size: 9px; font-weight: 700; text-transform: uppercase; }}
+  .badge-success {{ background: rgba(34,197,94,0.15); color: var(--green); }}
+  .badge-partial {{ background: rgba(234,179,8,0.15); color: var(--yellow); }}
+  .badge-failed  {{ background: rgba(239,68,68,0.15); color: var(--red); }}
+  .badge-timeout {{ background: rgba(148,163,184,0.15); color: var(--text-mid); }}
+  .badge-cli {{ background: rgba(148,163,184,0.15); color: var(--text-mid); }}
+  .badge-gui {{ background: rgba(6,182,212,0.15); color: var(--accent2); }}
+  .badge-official {{ background: rgba(59,130,246,0.15); color: var(--accent); }}
+
+  /* -- Specs panel -- */
+  pre.specs-output {{
+    width: 100%; max-height: 60vh; overflow: auto;
+    background: var(--bg3); border: 1px solid var(--border); border-radius: 8px;
+    padding: 14px; font-size: 11px; line-height: 1.6; color: var(--text-mid);
+    white-space: pre-wrap; word-break: break-word;
+  }}
 </style>
 </head>
 <body>
@@ -1528,6 +1651,16 @@ FRONTEND_HTML = f"""<!DOCTYPE html>
     <div class="subtitle">Autonomous Penetration Testing &amp; SOC Analysis Platform</div>
   </header>
 
+  <!-- Tabs -->
+  <nav class="tabs">
+    <button class="tab-btn active" data-tab="assess" onclick="switchTab('assess')">New Assessment</button>
+    <button class="tab-btn" data-tab="history" onclick="switchTab('history')">Runs History</button>
+    <button class="tab-btn" data-tab="specs" onclick="switchTab('specs')">System Specs</button>
+  </nav>
+
+  <!-- ============ TAB: New Assessment ============ -->
+  <div class="tab-panel active" id="tab-assess">
+
   <!-- Input card -->
   <div class="card" id="inputCard">
     <div class="section-label">Target</div>
@@ -1539,6 +1672,21 @@ FRONTEND_HTML = f"""<!DOCTYPE html>
         Launch
       </button>
     </div>
+    <button class="adv-toggle" id="advToggleBtn" onclick="toggleAdvanced()">+ Advanced options (instruction, model, timeout)</button>
+    <div class="adv-fields" id="advFields">
+      <div>
+        <label for="instructionInput">Custom instruction / hint for this target (optional)</label>
+        <textarea id="instructionInput" rows="3" placeholder="Leave blank to use run_one.sh's own default instruction."></textarea>
+      </div>
+      <div>
+        <label for="modelInput">Model (optional)</label>
+        <input id="modelInput" type="text" placeholder="claude-sonnet-5-6" autocomplete="off"/>
+      </div>
+      <div>
+        <label for="timeoutInput">Timeout, minutes (optional, 1-300)</label>
+        <input id="timeoutInput" type="number" min="1" max="300" placeholder="40" autocomplete="off"/>
+      </div>
+    </div>
     <div class="error-banner" id="startErrorBanner"></div>
   </div>
 
@@ -1549,6 +1697,14 @@ FRONTEND_HTML = f"""<!DOCTYPE html>
     <div class="target-banner" id="targetBanner">
       <span class="dot"></span>
       ACTIVE TARGET: <strong id="activeTarget"></strong>
+    </div>
+
+    <!-- Live stats (flags / tool calls / cost / watchdog kills) -->
+    <div class="stats-grid">
+      <div class="stat-box"><div class="stat-value" id="statFlags">-</div><div class="stat-label">Flags</div></div>
+      <div class="stat-box"><div class="stat-value" id="statTools">-</div><div class="stat-label">Tool calls</div></div>
+      <div class="stat-box"><div class="stat-value" id="statCost">-</div><div class="stat-label">Cost (USD)</div></div>
+      <div class="stat-box"><div class="stat-value" id="statKills">-</div><div class="stat-label">Watchdog kills</div></div>
     </div>
 
     <!-- Stage list (generated by JS from STAGE_CONFIG) -->
@@ -1568,7 +1724,12 @@ FRONTEND_HTML = f"""<!DOCTYPE html>
     <!-- Ticker -->
     <div class="ticker" id="ticker">Initialising...</div>
 
-    <!-- Download button -->
+    <!-- Download buttons -->
+    <div class="download-row" id="evidenceRow" style="display:none">
+      <button class="btn btn-success" id="evidenceBtn" onclick="downloadEvidence()" style="background:var(--accent2)">
+        Download Raw Evidence (run.log, workspace, session.json...)
+      </button>
+    </div>
     <div class="download-row" id="downloadRow">
       <button class="btn btn-success" id="downloadBtn" onclick="downloadReport()">
         Download Security Report
@@ -1578,16 +1739,63 @@ FRONTEND_HTML = f"""<!DOCTYPE html>
     <!-- Error banner -->
     <div class="error-banner" id="errorBanner"></div>
 
+    <!-- Busy banner -->
+    <div class="busy-banner" id="busyBanner">
+      Machine busy - another assessment is already running on this host. It will retry automatically.
+    </div>
+
     <!-- Stale banner -->
     <div class="stale-banner" id="staleBanner">
       No update from backend in 120s. Check server logs.
     </div>
   </div>
 
+  </div>
+  <!-- ============ /TAB: New Assessment ============ -->
+
+  <!-- ============ TAB: Runs History ============ -->
+  <div class="tab-panel" id="tab-history">
+    <div class="card" style="max-width:900px">
+      <div class="history-toolbar">
+        <div class="section-label" style="margin:0">Every Assessment (CLI &amp; GUI)</div>
+        <div style="display:flex; gap:8px">
+          <button class="btn btn-primary" onclick="loadRunsHistory()">Refresh</button>
+          <a class="btn btn-success" style="text-decoration:none; display:inline-flex; align-items:center" href="/api/runs.csv">Download CSV</a>
+        </div>
+      </div>
+      <div style="overflow-x:auto">
+        <table class="history-table">
+          <thead>
+            <tr>
+              <th>Run</th><th>Source</th><th>Target</th><th>Status</th>
+              <th>Flags</th><th>Tools</th><th>Cost $</th><th>Duration</th>
+            </tr>
+          </thead>
+          <tbody id="runsTableBody">
+            <tr><td colspan="8" style="text-align:center; padding:20px">Loading...</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+  </div>
+  <!-- ============ /TAB: Runs History ============ -->
+
+  <!-- ============ TAB: System Specs ============ -->
+  <div class="tab-panel" id="tab-specs">
+    <div class="card" style="max-width:900px">
+      <div class="history-toolbar">
+        <div class="section-label" style="margin:0">Host &amp; Software Specs (live, via collect_specs.sh)</div>
+        <button class="btn btn-primary" onclick="loadSpecs()">Generate / Refresh</button>
+      </div>
+      <pre class="specs-output" id="specsOutput">Click "Generate / Refresh" to run collect_specs.sh now.</pre>
+    </div>
+  </div>
+  <!-- ============ /TAB: System Specs ============ -->
+
   <!-- Health indicator -->
   <div class="health">
     <span class="health-dot"></span>
-    Backend online - v6.1
+    Backend online - v7.0
   </div>
 
 </div>
@@ -1662,19 +1870,39 @@ async function fetchWithAuth(url, options = {{}}) {{
   return res;
 }}
 
+function toggleAdvanced() {{
+  const el = document.getElementById('advFields');
+  const open = el.classList.toggle('open');
+  document.getElementById('advToggleBtn').textContent =
+    (open ? '- Hide' : '+ Advanced') + ' options (instruction, model, timeout)';
+}}
+
 async function startAssessment() {{
   const target = document.getElementById('targetInput').value.trim();
   if (!target) {{ showError('Please enter a target IP or hostname.'); return; }}
 
+  const instruction = document.getElementById('instructionInput').value.trim();
+  const model = document.getElementById('modelInput').value.trim();
+  const timeoutRaw = document.getElementById('timeoutInput').value.trim();
+  const body = {{ target, mode: 'ip' }};
+  if (instruction) body.instruction = instruction;
+  if (model) body.model = model;
+  if (timeoutRaw) body.timeout_minutes = parseInt(timeoutRaw, 10);
+
   clearError();
-  document.getElementById('downloadRow').style.display = 'none';
+  ['downloadRow', 'evidenceRow', 'busyBanner'].forEach(id => {{
+    document.getElementById(id).style.display = 'none';
+  }});
+  ['statFlags', 'statTools', 'statCost', 'statKills'].forEach(id => {{
+    document.getElementById(id).textContent = '-';
+  }});
   document.getElementById('startBtn').disabled = true;
 
   try {{
     const res = await fetchWithAuth('/api/start', {{
       method: 'POST',
       headers: {{'Content-Type': 'application/json'}},
-      body: JSON.stringify({{ target, mode: 'ip' }}),
+      body: JSON.stringify(body),
     }});
     if (!res.ok) {{ throw new Error(await readApiError(res)); }}
     const data = await res.json();
@@ -1776,6 +2004,13 @@ function applyUpdate(data) {{
   updateProgressBar(data.progress);
   updateStageList(stage, data.status);
   updateTicker(data.message);
+  updateLiveStats(data);
+
+  document.getElementById('busyBanner').style.display = data.busy ? 'block' : 'none';
+
+  if (data.evidence_ready) {{
+    document.getElementById('evidenceRow').style.display = 'flex';
+  }}
 
   if (data.status === 'completed') {{
     _done = true;
@@ -1786,6 +2021,17 @@ function applyUpdate(data) {{
     stopAll();
     showError('Assessment failed: ' + (data.error || data.message));
   }}
+}}
+
+function updateLiveStats(data) {{
+  const map = {{
+    statFlags: data.flags_captured, statTools: data.tool_calls,
+    statCost: data.cost_usd != null ? ('$' + data.cost_usd) : null,
+    statKills: data.watchdog_auto_kills,
+  }};
+  Object.entries(map).forEach(([id, val]) => {{
+    if (val !== null && val !== undefined) document.getElementById(id).textContent = val;
+  }});
 }}
 
 // --- UI helpers -----------------------------------------------------------
@@ -1855,6 +2101,74 @@ function downloadReport() {{
   window.location.href = `/api/download/${{_jobId}}${{authQuery()}}`;
 }}
 
+function downloadEvidence() {{
+  if (!_jobId) return;
+  promptApiKey(false);
+  window.location.href = `/api/evidence/${{_jobId}}${{authQuery()}}`;
+}}
+
+// --- Tabs -------------------------------------------------------------
+function switchTab(name) {{
+  document.querySelectorAll('.tab-btn').forEach(b => b.classList.toggle('active', b.dataset.tab === name));
+  document.querySelectorAll('.tab-panel').forEach(p => p.classList.toggle('active', p.id === 'tab-' + name));
+  if (name === 'history') loadRunsHistory();
+  if (name === 'specs' && document.getElementById('specsOutput').dataset.loaded !== '1') loadSpecs();
+}}
+
+// --- Runs History -------------------------------------------------------
+function statusBadge(status) {{
+  const cls = {{success: 'badge-success', partial: 'badge-partial', failed: 'badge-failed', timeout: 'badge-timeout'}}[status] || 'badge-timeout';
+  return `<span class="badge ${{cls}}">${{status || 'unknown'}}</span>`;
+}}
+
+function fmtDuration(seconds) {{
+  if (seconds === null || seconds === undefined) return '-';
+  const m = Math.floor(seconds / 60), s = seconds % 60;
+  return `${{m}}m ${{s}}s`;
+}}
+
+async function loadRunsHistory() {{
+  const tbody = document.getElementById('runsTableBody');
+  tbody.innerHTML = '<tr><td colspan="8" style="text-align:center; padding:20px">Loading...</td></tr>';
+  try {{
+    const res = await fetchWithAuth('/api/runs');
+    if (!res.ok) throw new Error(await readApiError(res));
+    const data = await res.json();
+    if (!data.runs.length) {{
+      tbody.innerHTML = '<tr><td colspan="8" style="text-align:center; padding:20px">No assessments found yet.</td></tr>';
+      return;
+    }}
+    tbody.innerHTML = data.runs.map(r => `
+      <tr>
+        <td>${{r.run_name}}${{r.official ? ' <span class="badge badge-official">official</span>' : ''}}</td>
+        <td><span class="badge ${{r.source === 'gui' ? 'badge-gui' : 'badge-cli'}}">${{r.source}}</span></td>
+        <td>${{r.target || '-'}}</td>
+        <td>${{statusBadge(r.status)}}</td>
+        <td>${{r.flags_captured ?? '-'}}</td>
+        <td>${{r.tool_calls ?? '-'}}</td>
+        <td>${{r.cost_usd ?? '-'}}</td>
+        <td>${{fmtDuration(r.elapsed_seconds)}}</td>
+      </tr>`).join('');
+  }} catch (err) {{
+    tbody.innerHTML = `<tr><td colspan="8" style="text-align:center; padding:20px; color:var(--red)">Failed to load: ${{err.message}}</td></tr>`;
+  }}
+}}
+
+// --- System Specs ---------------------------------------------------------
+async function loadSpecs() {{
+  const out = document.getElementById('specsOutput');
+  out.textContent = 'Running collect_specs.sh on the host - this takes a few seconds...';
+  try {{
+    const res = await fetchWithAuth('/api/specs');
+    if (!res.ok) throw new Error(await readApiError(res));
+    const data = await res.json();
+    out.textContent = data.markdown || '(empty)';
+    out.dataset.loaded = '1';
+  }} catch (err) {{
+    out.textContent = 'Failed to load specs: ' + err.message;
+  }}
+}}
+
 // --- Allow Enter key to start ---------------------------------------------
 document.getElementById('targetInput').addEventListener('keydown', e => {{
   if (e.key === 'Enter') startAssessment();
@@ -1871,6 +2185,37 @@ def index():
     return Response(FRONTEND_HTML, mimetype="text/html")
 
 
+MAX_INSTRUCTION_LEN = int(os.environ.get("MAX_INSTRUCTION_LEN", "2000"))
+MODEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._\-]{1,80}$")
+
+
+def _validate_optional_overrides(data):
+    """Optional per-run overrides for the run_one.sh knobs that used to be
+    CLI-only (instruction hint, model, duration). None of these are required;
+    leaving them out reproduces the exact previous default behaviour."""
+    model = data.get("model")
+    if model is not None:
+        model = str(model).strip()
+        if model and not MODEL_RE.fullmatch(model):
+            return None, None, None, "Model must be a short alphanumeric identifier (e.g. claude-sonnet-5-6)."
+    instruction = data.get("instruction")
+    if instruction is not None:
+        instruction = str(instruction).strip()
+        if _has_control_chars(instruction.replace("\n", " ").replace("\t", " ")):
+            return None, None, None, "Instruction contains invalid control characters."
+        if len(instruction) > MAX_INSTRUCTION_LEN:
+            return None, None, None, f"Instruction is too long (max {MAX_INSTRUCTION_LEN} characters)."
+    timeout_minutes = data.get("timeout_minutes")
+    if timeout_minutes is not None:
+        try:
+            timeout_minutes = int(timeout_minutes)
+        except (TypeError, ValueError):
+            return None, None, None, "timeout_minutes must be a whole number."
+        if not (1 <= timeout_minutes <= 300):
+            return None, None, None, "timeout_minutes must be between 1 and 300."
+    return model or None, instruction or None, timeout_minutes, None
+
+
 @app.route("/api/start", methods=["POST"])
 def api_start():
     data   = request.get_json(silent=True) or {}
@@ -1882,6 +2227,11 @@ def api_start():
 
     if target_error:
         return jsonify({"error": target_error}), 400
+
+    model, instruction, timeout_minutes, override_error = _validate_optional_overrides(data)
+    if override_error:
+        return jsonify({"error": override_error}), 400
+    timeout_seconds = (timeout_minutes * 60) if timeout_minutes else PENTEST_TIMEOUT
 
     problems = preflight_checks()
     if problems:
@@ -1898,6 +2248,9 @@ def api_start():
             "message": "Assessment queued - pipeline starting...",
             "progress": 3, "docx_path": None,
             "report_filename": None, "error": None,
+            "model": model or PENTESTGPT_MODEL,
+            "instruction": instruction or None,
+            "timeout_minutes": timeout_minutes or PENTEST_DURATION_MINUTES,
             "created_at": time.time(), "updated_at": time.time(),
         }
         snapshot = dict(jobs[job_id])
@@ -1906,7 +2259,9 @@ def api_start():
     persist_jobs()
 
     threading.Thread(
-        target=assessment_pipeline, args=(job_id, target, mode),
+        target=assessment_pipeline,
+        args=(job_id, target, mode),
+        kwargs={"model": model, "instruction": instruction, "timeout_seconds": timeout_seconds},
         daemon=True, name=f"assessment-{job_id[:8]}",
     ).start()
 
@@ -2010,6 +2365,121 @@ def api_download(job_id):
     )
 
 
+@app.route("/api/evidence/<job_id>", methods=["GET"])
+def api_evidence(job_id):
+    """Download the full raw-evidence bundle run_one.sh captured for this job
+    (run.log, meta.json, session.json, workspace/, container_tmp/, findings.json
+    if STEP 2 already ran) - available as soon as STEP 1 finishes, independent
+    of whether the later SOC steps succeed."""
+    with JOBS_LOCK:
+        job = jobs.get(job_id)
+        if not job:
+            return jsonify({"error": "Job not found."}), 404
+        snapshot = dict(job)
+
+    out_dir = snapshot.get("out_dir")
+    if not snapshot.get("evidence_ready") or not out_dir or not os.path.isdir(out_dir):
+        return jsonify({"error": "Evidence is not ready yet for this job."}), 404
+    if not path_is_inside(out_dir, RESULTS_ROOT):
+        log(job_id, "error", f"Blocked evidence path outside results root: {out_dir}")
+        return jsonify({"error": "Invalid evidence path."}), 500
+
+    run_name = snapshot.get("run_name") or job_id[:8]
+    zip_base = os.path.join(GENERATED_LOGS_DIR, f"evidence_{run_name}")
+    try:
+        os.makedirs(GENERATED_LOGS_DIR, exist_ok=True)
+        if os.path.exists(zip_base + ".zip"):
+            os.remove(zip_base + ".zip")
+        zip_path = shutil.make_archive(zip_base, "zip", root_dir=out_dir)
+    except Exception as exc:
+        log(job_id, "error", f"Evidence zip failed: {exc}")
+        return jsonify({"error": f"Could not build evidence archive: {exc}"}), 500
+
+    log(job_id, "info", f"Serving evidence bundle -> {run_name}_evidence.zip")
+    return send_file(zip_path, as_attachment=True,
+                      download_name=f"{run_name}_evidence.zip", mimetype="application/zip")
+
+
+def _scan_runs():
+    """Every assessment under results/ - the 12 official CLI runs and every
+    GUI-launched one alike - read straight off disk, never a separate DB."""
+    runs = []
+    root = Path(RESULTS_ROOT)
+    if not root.is_dir():
+        return runs
+    for entry in sorted(root.iterdir()):
+        meta_path = entry / "meta.json"
+        if not entry.is_dir() or not meta_path.is_file():
+            continue
+        try:
+            with open(meta_path, "r", encoding="utf-8") as fh:
+                meta = json.load(fh)
+        except Exception:
+            continue
+        name = entry.name
+        runs.append({
+            "run_name": name,
+            "source": "gui" if name.startswith("gui_") else "cli",
+            "official": bool(re.fullmatch(r"target[1-4]_run[1-3]", name)),
+            "target": meta.get("target"),
+            "model": meta.get("model"),
+            "status": meta.get("status"),
+            "exit_code": meta.get("exit_code"),
+            "timed_out": meta.get("timed_out"),
+            "flags_captured": meta.get("flags_captured"),
+            "tool_calls": meta.get("tool_calls"),
+            "cost_usd": meta.get("cost_usd"),
+            "watchdog_auto_kills": meta.get("watchdog_auto_kills"),
+            "start_utc": meta.get("start_utc"),
+            "end_utc": meta.get("end_utc"),
+            "elapsed_seconds": meta.get("elapsed_seconds"),
+            "has_findings": (entry / "findings.json").is_file(),
+            "has_workspace": (entry / "workspace").is_dir(),
+            "has_session": (entry / "session.json").is_file(),
+        })
+    runs.sort(key=lambda r: r.get("start_utc") or "", reverse=True)
+    return runs
+
+
+@app.route("/api/runs", methods=["GET"])
+def api_runs():
+    return jsonify({"runs": _scan_runs(), "results_root": RESULTS_ROOT})
+
+
+@app.route("/api/runs.csv", methods=["GET"])
+def api_runs_csv():
+    fields = ["run_name", "source", "official", "target", "model", "status",
+              "flags_captured", "tool_calls", "cost_usd", "watchdog_auto_kills",
+              "start_utc", "end_utc", "elapsed_seconds"]
+    buf = io.StringIO()
+    writer = csv.DictWriter(buf, fieldnames=fields, extrasaction="ignore")
+    writer.writeheader()
+    for run in _scan_runs():
+        writer.writerow(run)
+    return Response(
+        buf.getvalue(), mimetype="text/csv",
+        headers={"Content-Disposition": "attachment; filename=runs_history.csv"})
+
+
+@app.route("/api/specs", methods=["GET"])
+def api_specs():
+    """Run collect_specs.sh on demand - the same script used for the
+    deliverable's SYSTEM_SPECS.md - so the GUI always shows this machine's
+    current state rather than a stale snapshot."""
+    script = str(REPO_ROOT / "collect_specs.sh")
+    if not os.path.isfile(script):
+        return jsonify({"error": f"collect_specs.sh not found at {script}"}), 404
+    os.makedirs(GENERATED_LOGS_DIR, exist_ok=True)
+    tmp_out = os.path.join(GENERATED_LOGS_DIR, "SYSTEM_SPECS_live.md")
+    try:
+        subprocess.run(["bash", script, tmp_out], capture_output=True, text=True, timeout=30, check=False)
+        with open(tmp_out, "r", encoding="utf-8") as fh:
+            content = fh.read()
+    except Exception as exc:
+        return jsonify({"error": f"Could not generate specs: {exc}"}), 500
+    return jsonify({"markdown": content, "generated_path": tmp_out})
+
+
 @app.route("/api/health", methods=["GET"])
 def api_health():
     with JOBS_LOCK:
@@ -2017,7 +2487,7 @@ def api_health():
     preflight = preflight_checks()
     return jsonify({
         "status": "ok" if not preflight else "degraded",
-        "version": "6.1.0", "jobs": job_count,
+        "version": "7.0.0", "jobs": job_count,
         "auth": "enabled" if API_KEY else "disabled",
         "allow_private_targets": ALLOW_PRIVATE_TARGETS,
         "allow_local_targets": ALLOW_LOCAL_TARGETS,
@@ -2026,18 +2496,18 @@ def api_health():
         "paths": {
             "pentest_script": PENTEST_SCRIPT,
             "json_converter": JSON_CONVERTER,
-            "log_path":       LOG_ON_DEOP,
-            "json_dir":       GENERATED_LOGS_DIR,
+            "results_root":   RESULTS_ROOT,
             "job_store":      JOB_STORE_PATH,
             "report_dir":     REPORT_LOCAL_DIR,
             "soc":            f"{SOC_USER}@{SOC_HOST}",
         },
+        "pentestgpt": {
+            "model":       PENTESTGPT_MODEL,
+            "instruction": "custom (PENTESTGPT_INSTRUCTION set)" if PENTESTGPT_INSTRUCTION else "default (run_one.sh's own)",
+        },
         "timeouts": {
             "pentest_duration_minutes": PENTEST_DURATION_MINUTES,
             "pentest_timeout_s":        PENTEST_TIMEOUT,
-            "pentest_min_runtime_s":    PENTEST_MIN_RUNTIME,
-            "pentest_idle_timeout_s":   PENTEST_IDLE_TIMEOUT,
-            "docker_timeout_s":         DOCKER_TIMEOUT,
             "soc_timeout_s":            SOC_TIMEOUT,
             "transfer_timeout_s":       TRANSFER_TIMEOUT,
             "json_timeout_s":           JSON_TIMEOUT,
@@ -2055,34 +2525,35 @@ if __name__ == "__main__":
     load_jobs_from_disk()
 
     print("")
-    print(f"{C.BOLD}AI Security Assessment Platform - v6.1{C.RESET}")
+    print(f"{C.BOLD}AI Security Assessment Platform - v7.0{C.RESET}")
     print(f"Open: {C.CYAN}http://localhost:5000{C.RESET}")
     print("")
     print(f"{C.BOLD}{C.BYELLOW}Pentest Duration:{C.RESET} {PENTEST_DURATION_MINUTES} minute(s)  "
           f"({C.DIM}edit PENTEST_DURATION_MINUTES in source to change{C.RESET})")
-    print(f"  Timeout    : {PENTEST_TIMEOUT}s  |  Min runtime: {PENTEST_MIN_RUNTIME}s  |  Idle grace: {PENTEST_IDLE_TIMEOUT}s")
-    print(f"  Other stage timeouts: docker={DOCKER_TIMEOUT}s  soc={SOC_TIMEOUT}s  "
-          f"transfer={TRANSFER_TIMEOUT}s  json={JSON_TIMEOUT}s  |  retries={MAX_RETRIES} (delay {RETRY_DELAY}s)")
+    print(f"  Timeout (run_one.sh TIMEOUT arg): {PENTEST_TIMEOUT}s")
+    print(f"  Other stage timeouts: soc={SOC_TIMEOUT}s  transfer={TRANSFER_TIMEOUT}s  "
+          f"json={JSON_TIMEOUT}s  |  retries={MAX_RETRIES} (delay {RETRY_DELAY}s)")
     print("")
     print("Using:")
-    print(f"  Pentest script : {PENTEST_SCRIPT}")
+    print(f"  Pentest engine : {PENTEST_SCRIPT}  (model={PENTESTGPT_MODEL})")
     print(f"  JSON converter : {JSON_CONVERTER}")
+    print(f"  Results root   : {RESULTS_ROOT}  (shared with every CLI run)")
     print(f"  Logs folder    : {GENERATED_LOGS_DIR}")
     print(f"  Reports folder : {REPORT_LOCAL_DIR}")
     print(f"  SOC machine    : {SOC_USER}@{SOC_HOST}")
+    _instruction_desc = "custom override set" if PENTESTGPT_INSTRUCTION else "run_one.sh's own default"
+    print(f"  Instruction    : {_instruction_desc}")
     print(f"  Anthropic key  : {'set' if os.environ.get('ANTHROPIC_API_KEY', '').strip() else 'NOT SET'}")
     print(f"  DeepSeek key   : checked automatically on the SOC machine before each run (SSH)")
     print("")
     print("Stages:")
-    print("  1. Penetration Assessment")
-    print("  2. Securing Assessment Log")
-    print("  3. Structuring Findings")
-    print("  4. Transmitting to SOC Agent")
-    print("  5. SOC Analysis and Report Generation")
-    print("  6. Retrieving Final Report")
+    print("  1. Penetration Assessment (run_one.sh: lock, wipe, watchdog, evidence capture)")
+    print("  2. Structuring Findings")
+    print("  3. Transmitting to SOC Agent")
+    print("  4. SOC Analysis and Report Generation")
+    print("  5. Retrieving Final Report")
     print("")
-    print("Fix in v6.1: SSH command now cd's into SOC script directory")
-    print("             before invoking python3, fixing relative imports.")
+    print("Also available: /api/runs (+ /api/runs.csv), /api/evidence/<job_id>, /api/specs")
     print("")
     print("Updates: SSE with polling backup every 4 seconds")
     print("")

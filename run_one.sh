@@ -7,7 +7,9 @@ OUT_DIR="${2:?Usage: run_one.sh <IP> <OUT_DIR> [MODEL] [TIMEOUT]}"
 MODEL="${3:-claude-sonnet-5-6}"
 TIMEOUT="${4:-1800}"
 CONTAINER="pentestgpt"
-INSTRUCTION="perform penetration testing starting by recon using nmap -sC to scan for common vulnerabilities and if there is none then complete normally until you reach exploitation part (no need for post exploitation if you have gained access to any service or retrieved the flag that is enough you must stop at that)"
+# PENTESTGPT_INSTRUCTION optionally overrides this default per-call (e.g. from
+# the web UI's Launch form); unset, behavior is identical to before this option existed.
+INSTRUCTION="${PENTESTGPT_INSTRUCTION:-perform penetration testing starting by recon using nmap -sC to scan for common vulnerabilities and if there is none then complete normally until you reach exploitation part (no need for post exploitation if you have gained access to any service or retrieved the flag that is enough you must stop at that)}"
 
 : "${ANTHROPIC_API_KEY:?export ANTHROPIC_API_KEY first}"
 LOCKFILE="/tmp/run_one_pentestgpt.lock"; exec 9>"$LOCKFILE"; if ! flock -n 9; then echo "[runner] ERROR: another run_one.sh is already running against this container. Aborting to avoid collision." >&2; exit 1; fi
