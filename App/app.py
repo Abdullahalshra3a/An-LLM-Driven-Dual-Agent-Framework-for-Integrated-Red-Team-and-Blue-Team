@@ -483,16 +483,16 @@ def _terminate_process(process, grace=5):
     try:
         _signal_process_tree(process, signal.SIGTERM)
         process.wait(timeout=grace)
+        return
     except subprocess.TimeoutExpired:
-        try:
-            _signal_process_tree(process, signal.SIGKILL)
-        except Exception:
-            pass
+        pass
     except Exception:
-        try:
-            _signal_process_tree(process, signal.SIGKILL)
-        except Exception:
-            pass
+        pass
+    try:
+        _signal_process_tree(process, signal.SIGKILL)
+        process.wait(timeout=grace)
+    except Exception:
+        pass
 
 
 def _shell_quote(value):
@@ -1357,8 +1357,10 @@ def assessment_pipeline(job_id, target, mode, model=None, instruction=None, time
                 last_error = None
                 break
             except MachineBusyError as exc:
-                with JOBS_LOCK:
-                    jobs[job_id]["busy"] = True
+                # Fatal, not a transient retry state: this aborts the whole
+                # attempt loop right here, so there is no "busy" banner to
+                # show - that flag is for a state that actually still expects
+                # an automatic retry, which this one no longer does.
                 log(job_id, "warn", str(exc))
                 raise RuntimeError(
                     "Another assessment is already running on this machine. "
