@@ -33,6 +33,10 @@ Keep these three separate in anything you write about this project — they are 
 
 ## System Architecture & Data Flow
 
+<details>
+<summary><b>Click to expand — detailed pipeline diagram (3 models, infra, monitoring, deliverable)</b></summary>
+<br>
+
 ```mermaid
 flowchart TB
     IP["🎯 Target IP<br/>(HackTheBox lab, via VPN)"]
@@ -131,6 +135,8 @@ flowchart TB
 | 🔴 Red | The final packaged deliverable |
 
 **Reading the arrows:** `==>` is the main pipeline (one run's critical path, target → Sonnet → Haiku → DeepSeek). Thin solid `-->` is a direct data dependency. Dotted `-.->` is "also feeds into" / "is watched by" — not on the critical path, and never blocks it. Two terminals run in parallel during Stage ①: the pipeline terminal (silent until done) and a monitoring terminal (`watch_run.sh` / `live_dashboard.sh`), tailing the same `run.log` read-only.
+
+</details>
 
 ---
 
