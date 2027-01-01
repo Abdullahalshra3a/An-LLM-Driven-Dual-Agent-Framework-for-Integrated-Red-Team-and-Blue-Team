@@ -9,7 +9,7 @@ from pathlib import Path
 
 from dotenv import load_dotenv
 
-SOC_BASE = Path("/home/kali/An-LLM-Driven-Dual-Agent-Framework-for-Integrated-Red-Team-and-Blue-Team/soc_side)
+SOC_BASE = Path(os.environ.get("SOC_BASE_DIR", Path(__file__).resolve().parent))
 load_dotenv(SOC_BASE / ".env")
 
 WATCH_DIR_DEFAULT = SOC_BASE / "samples"

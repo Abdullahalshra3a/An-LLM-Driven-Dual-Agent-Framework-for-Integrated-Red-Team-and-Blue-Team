@@ -3,7 +3,7 @@ from __future__ import annotations
 import sys
 from pathlib import Path
 
-from llm.clients.deepseek_r1_client import call_deepseek_r1
+from llm.clients.deepseek_r1_client import call_deepseek_r1, FORCED_MODEL
 from api.render_report import render_md
 from api.render_docx_report import render_docx
 
@@ -45,7 +45,7 @@ def process(run_id: str) -> dict:
         "md_report_path": str(REPORTS_MD / f"{run_id}_report.md"),
         "docx_report_path": str(REPORTS_DOCX / f"{run_id}_report.docx"),
         "status": "completed",
-        "model": "deepseek-reasoner",
+        "model": FORCED_MODEL,
         "normalization": "disabled",
     }
 

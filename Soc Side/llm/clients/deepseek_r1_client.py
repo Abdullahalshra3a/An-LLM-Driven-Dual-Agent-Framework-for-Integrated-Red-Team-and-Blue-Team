@@ -4,7 +4,7 @@ import json
 import os
 from pathlib import Path
 from typing import Any
-
+import time
 from openai import OpenAI
 from dotenv import load_dotenv
 
@@ -15,10 +15,10 @@ PROMPT_PATH = BASE / "llm" / "prompts" / "soc_system_prompt.txt"
 INTAKE_DIR = BASE / "logs" / "intake"
 
 DEEPSEEK_API_KEY = os.getenv("DEEPSEEK_API_KEY")
-DEEPSEEK_BASE_URL = os.getenv("DEEPSEEK_BASE_URL", "https://api.deepseek.com")
+DEEPSEEK_BASE_URL = os.getenv("DEEPSEEK_BASE_URL", "https://api.sandbase.ai/v1")
 
-# forced model only
-FORCED_MODEL = "deepseek-reasoner"
+# model is configurable via .env (DEEPSEEK_MODEL)
+FORCED_MODEL = os.getenv("DEEPSEEK_MODEL", "deepseek/deepseek-v4.1-flash:free")
 
 if not DEEPSEEK_API_KEY:
     raise RuntimeError("DEEPSEEK_API_KEY is not set")
@@ -75,15 +75,31 @@ def call_deepseek_r1(run_id: str) -> dict[str, Any]:
 
     print(f"[LLM] run_id={run_id} model={FORCED_MODEL}")
 
-    response = client.chat.completions.create(
-        model=FORCED_MODEL,
-        messages=[
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": user_prompt},
-        ],
-        temperature=0.1,
-    )
 
+    response = None
+    last_err = None
+    for attempt in range(1, 6):
+        try:
+            response = client.chat.completions.create(
+                model=FORCED_MODEL,
+                messages=[
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": user_prompt},
+                ],
+                temperature=0.1,
+            )
+            break
+        except Exception as e:
+            last_err = e
+            m = str(e).lower()
+            if any(x in m for x in ("503", "overload", "429", "rate", "timeout", "temporar")):
+                wait = 5 * attempt
+                print(f"[LLM] attempt {attempt}/5 failed ({str(e)[:70]}); retry in {wait}s...")
+                time.sleep(wait)
+                continue
+            raise
+    if response is None:
+        raise RuntimeError(f"DeepSeek unavailable after 5 retries: {last_err}")
     raw_content = response.choices[0].message.content or ""
     cleaned = _extract_json_text(raw_content)
 

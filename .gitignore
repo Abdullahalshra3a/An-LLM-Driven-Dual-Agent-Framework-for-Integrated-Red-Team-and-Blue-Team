@@ -1,0 +1,16 @@
+.env
+.env.*
+.venv/
+venv/
+__pycache__/
+*.key
+Soc Side/logs/
+Soc Side/reports/
+Soc Side/public_reports/
+Soc Side/samples/processed/
+Soc Side/samples/failed/
+Generated_logs/
+
+results/
+runs/
+Soc Side/samples/spindle_test.json
