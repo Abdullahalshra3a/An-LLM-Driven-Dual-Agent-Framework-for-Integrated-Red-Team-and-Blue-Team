@@ -29,7 +29,7 @@ Two LLM agents sharing one evidence pipeline:
 
 Keep these three separate in anything you write about this project — they are never the same model.
 
-**On "DeepSeek V4.1 Flash":** this project's official results call it as `deepseek/deepseek-v4.1-flash:free` through SandBase (an aggregator, using its own OpenRouter-style model slug) — no DeepSeek account needed. The same model is also reachable directly through DeepSeek's own official API (an account at platform.deepseek.com, no aggregator), where DeepSeek itself calls it `deepseek-flash` — see the `.env` block below for both sets of values.
+*(DeepSeek V4.1 Flash is reachable through more than one provider — see the `.env` setup below for the exact values.)*
 
 ---
 
@@ -83,7 +83,7 @@ flowchart TB
 
     subgraph STAGE3["③ SOC / BLUE TEAM — Security Analysis"]
         direction TB
-        AGENT3["🤖 <b>deepseek/deepseek-v4.1-flash:free</b><br/>via SandBase API · <code>run_soc.py</code>"]
+        AGENT3["🤖 <b>DeepSeek V4.1 Flash</b><br/><code>run_soc.py</code>"]
         RETRY["🔁 Retry/backoff<br/>5 attempts on 503 / 429 / timeout"]
         OUT3A["JSON report"]
         OUT3B["Markdown report"]

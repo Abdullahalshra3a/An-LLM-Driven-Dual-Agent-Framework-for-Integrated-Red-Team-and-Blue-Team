@@ -100,7 +100,7 @@ OpenVPN 2.7.10 x86_64-pc-linux-gnu [SSL (OpenSSL)] [LZO] [LZ4] [EPOLL] [PKCS11] 
 ```
 Red Team agent (PentestGPT exploitation):  claude-sonnet-5-6   (Anthropic API)
 Log-to-JSON converter:                     claude-haiku-4-5-20251001   (Anthropic API)
-SOC / Blue Team analyzer:                  deepseek/deepseek-v4.1-flash:free   (via SandBase API)
+SOC / Blue Team analyzer:                  DeepSeek V4.1 Flash
 ```
 
 ## Experiment Tooling Versions

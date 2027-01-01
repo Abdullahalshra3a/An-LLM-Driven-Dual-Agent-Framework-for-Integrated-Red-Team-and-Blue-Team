@@ -62,7 +62,7 @@ echo "## Exact LLM Model Identifiers Used"
 echo '```'
 echo "Red Team agent (PentestGPT exploitation):  claude-sonnet-5-6   (Anthropic API)"
 echo "Log-to-JSON converter:                     claude-haiku-4-5-20251001   (Anthropic API)"
-echo "SOC / Blue Team analyzer:                  deepseek/deepseek-v4.1-flash:free   (via SandBase API)"
+echo "SOC / Blue Team analyzer:                  DeepSeek V4.1 Flash"
 echo '```'
 echo ""
 echo "## Experiment Tooling Versions"
