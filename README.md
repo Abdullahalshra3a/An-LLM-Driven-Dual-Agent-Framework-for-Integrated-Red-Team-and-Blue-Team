@@ -80,6 +80,11 @@ cd ..
 export ANTHROPIC_API_KEY="your_anthropic_key"
 bash run_one.sh <TARGET_IP> results/run1
 # → in a second terminal: bash watch_run.sh results/run1/run.log
+```
+
+> **Tip — targets that need extra hints:** generic recon-then-exploit guidance doesn't always surface the path forward (e.g. a login form that needs a known username/password, or a vulnerability class the agent should specifically look for). `run_one.sh` passes a single `INSTRUCTION` string straight to PentestGPT — edit that variable near the top of the script before running to add any target-specific hints (credentials to try, a CVE to focus on, etc.).
+
+```bash
 
 # 5. Convert the log and generate the SOC report
 python3 "Pentest side/claude_log_to_json.py" results/run1/run.log "Soc Side/samples/run1.json"
