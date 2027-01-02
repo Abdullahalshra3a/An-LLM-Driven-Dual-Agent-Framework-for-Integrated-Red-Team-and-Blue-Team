@@ -16,3 +16,5 @@ App/soc_report/
 results/
 runs/
 Soc Side/samples/spindle_test.json
+redteam_results_template.xlsx
+package_deliverable.sh
