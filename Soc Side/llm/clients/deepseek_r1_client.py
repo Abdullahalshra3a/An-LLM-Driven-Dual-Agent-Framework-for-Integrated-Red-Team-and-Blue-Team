@@ -90,7 +90,8 @@ def call_deepseek_r1(run_id: str) -> dict[str, Any]:
 
     response = None
     last_err = None
-    for attempt in range(1, 6):
+    MAX_ATTEMPTS = 8
+    for attempt in range(1, MAX_ATTEMPTS + 1):
         try:
             response = client.chat.completions.create(
                 model=FORCED_MODEL,
@@ -105,13 +106,19 @@ def call_deepseek_r1(run_id: str) -> dict[str, Any]:
             last_err = e
             m = str(e).lower()
             if any(x in m for x in ("503", "overload", "429", "rate", "timeout", "temporar")):
-                wait = 5 * attempt
-                print(f"[LLM] attempt {attempt}/5 failed ({str(e)[:70]}); retry in {wait}s...")
+                # "Overloaded, try later" is a shared free-tier capacity
+                # issue, not a per-request glitch - it tends to clear over
+                # minutes, not seconds, so the backoff grows and caps at
+                # 60s rather than staying short (5,10,...,25s previously
+                # gave up after only 75s total, too soon to ride out a real
+                # outage; this caps each job at ~6 minutes before giving up).
+                wait = min(10 * attempt, 60)
+                print(f"[LLM] attempt {attempt}/{MAX_ATTEMPTS} failed ({str(e)[:70]}); retry in {wait}s...")
                 time.sleep(wait)
                 continue
             raise
     if response is None:
-        raise RuntimeError(f"DeepSeek unavailable after 5 retries: {last_err}")
+        raise RuntimeError(f"DeepSeek unavailable after {MAX_ATTEMPTS} retries: {last_err}")
     raw_content = response.choices[0].message.content or ""
     cleaned = _extract_json_text(raw_content)
 

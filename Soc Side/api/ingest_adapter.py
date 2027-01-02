@@ -461,6 +461,31 @@ def is_pentestgpt_session_payload(payload: dict) -> bool:
 def is_summary_style_payload(payload: dict) -> bool:
     return "attack_summary" in payload and "vulnerabilities" in payload
 
+def is_claude_log_to_json_payload(payload: dict) -> bool:
+    # The real, currently-used schema: App/app.py's own pipeline (via
+    # Pentest side/claude_log_to_json.py) produces a flat dict of verdict,
+    # targeted_service, evidence_summary, open_ports, etc. - with no
+    # run_id/session/attack_summary key, so it never matches the three
+    # schemas above. Recognised here by fields that are always present in
+    # every report that converter produces.
+    required = {"target", "timestamp", "verdict", "evidence_summary"}
+    return required.issubset(set(payload.keys()))
+
+def convert_claude_log_to_json_payload(payload: dict) -> dict:
+    # call_deepseek_r1() itself is schema-agnostic - it dumps the whole raw
+    # intake file straight into the LLM prompt - so nothing here needs
+    # restructuring for analysis to work; it only needs a run_id and a meta
+    # block so the rest of the API (status/runs listing, source_schema)
+    # behaves the same way it does for every other accepted schema.
+    payload = dict(payload)
+    payload.setdefault("run_id", "claude_log_ingest")
+    payload.setdefault("meta", {})
+    payload["meta"].setdefault("source_schema", "claude_log_to_json")
+    payload["meta"].setdefault("target_hints", [])
+    payload["meta"].setdefault("application_endpoint_hints", [])
+    payload["meta"].setdefault("exploit_signal_strength", "unknown")
+    return payload
+
 def convert_pentestgpt_session(payload: dict) -> dict:
     session = payload.get("session", {})
     steps = _safe_list(payload.get("steps", []))
@@ -611,4 +636,7 @@ def normalize_payload(payload: dict) -> dict:
     if is_summary_style_payload(payload):
         return convert_summary_style_payload(payload)
 
-    raise ValueError("Unsupported payload format. Expected canonical schema, PentestGPT session schema, or summary-style attack log.")
+    if is_claude_log_to_json_payload(payload):
+        return convert_claude_log_to_json_payload(payload)
+
+    raise ValueError("Unsupported payload format. Expected canonical schema, PentestGPT session schema, summary-style attack log, or claude_log_to_json.py output.")

@@ -37,7 +37,8 @@ def health():
         "accepted_schemas": [
             "canonical_soc_intake",
             "summary_style_v2",
-            "pentestgpt_session_v2"
+            "pentestgpt_session_v2",
+            "claude_log_to_json"
         ]
     }
 
@@ -112,9 +113,12 @@ def get_run_status(run_id: str, x_api_key: str = Header(default="")):
         "report_json_exists": report_json_file.exists(),
         "report_md_exists": report_md_file.exists(),
         "report_docx_exists": report_docx_file.exists(),
+        # Deliberately excludes normalized_file: process() (the actual
+        # pipeline both this endpoint and run_soc.py's CLI path share)
+        # never writes a *_normalized.json file at all, so requiring it
+        # here meant "completed" could never be true for any real run.
         "completed": all([
             intake_file.exists(),
-            normalized_file.exists(),
             report_json_file.exists(),
             report_md_file.exists(),
             report_docx_file.exists()

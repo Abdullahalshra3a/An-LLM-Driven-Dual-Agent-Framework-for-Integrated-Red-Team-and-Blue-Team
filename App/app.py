@@ -38,6 +38,7 @@ Run:
 import os
 import sys
 import ast
+import secrets
 import uuid
 import subprocess
 import threading
@@ -69,6 +70,7 @@ except ImportError:
 
 from flask import Flask, jsonify, request, send_file, Response, stream_with_context
 from flask_cors import CORS
+import requests
 
 # Flask setup
 app = Flask(__name__)
@@ -588,6 +590,109 @@ def _local_soc_venv_python():
     return str(venv_python) if venv_python.is_file() else "python3"
 
 
+# -- SOC HTTP API (FR1 / Table 4) -----------------------------------------
+# Soc Side/api/main.py is a real FastAPI service implementing every
+# endpoint the paper documents (/health, /soc/intake, /soc/runs,
+# /soc/run/{id}/status, /soc/report/{id}, /soc/report/{id}/markdown), but
+# nothing used to ever launch it - run_soc_local() below called run_soc.py
+# as a direct subprocess instead, bypassing the documented API entirely.
+# These functions make that API the real, exercised integration point:
+# ensure it is running, POST the findings to it exactly as FR1 describes,
+# and only fall back to the proven direct-subprocess path if anything
+# about the HTTP path fails - so this can never make a run less reliable
+# than it already was, only (when it works) more architecturally honest.
+SOC_API_HOST = "127.0.0.1"
+SOC_API_PORT = int(os.environ.get("SOC_API_PORT", "8787"))
+SOC_API_STARTUP_TIMEOUT = 20
+
+_SOC_API_LOCK = threading.Lock()
+
+
+def _soc_api_base_url():
+    return f"http://{SOC_API_HOST}:{SOC_API_PORT}"
+
+
+def _ensure_soc_api_token():
+    """Same secret needed on both sides of the HTTP call. Generated once,
+    persisted to this repo's own .env (0600 perms, the same helper already
+    used for ANTHROPIC_API_KEY/DEEPSEEK), and always injected explicitly
+    into the subprocess's own environment when we spawn it below - so this
+    never depends on Soc Side/.env being loaded by that process (api/main.py
+    never calls load_dotenv() itself; it only reads os.environ directly)."""
+    token = os.environ.get("SOC_API_TOKEN")
+    if token:
+        return token
+    token = secrets.token_hex(24)
+    _update_env_file(ENV_FILE_PATH, "SOC_API_TOKEN", token)
+    os.environ["SOC_API_TOKEN"] = token
+    return token
+
+
+def _soc_api_health_ok(timeout=2):
+    try:
+        r = requests.get(f"{_soc_api_base_url()}/health", timeout=timeout)
+        return r.status_code == 200
+    except requests.RequestException:
+        return False
+
+
+def _ensure_soc_api_running():
+    """Idempotent: does nothing if something already answers /health -
+    whether that is an instance this very process started earlier in its
+    own lifetime, or one started some other way. Only spawns uvicorn,
+    once, if nothing responds."""
+    with _SOC_API_LOCK:
+        if _soc_api_health_ok():
+            return
+        token = _ensure_soc_api_token()
+        env = {**os.environ, "SOC_API_TOKEN": token}
+        subprocess.Popen(
+            [_local_soc_venv_python(), "-m", "uvicorn", "api.main:app",
+             "--host", SOC_API_HOST, "--port", str(SOC_API_PORT)],
+            cwd=str(LOCAL_SOC_DIR), env=env,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        deadline = time.time() + SOC_API_STARTUP_TIMEOUT
+        while time.time() < deadline:
+            if _soc_api_health_ok():
+                return
+            time.sleep(0.5)
+        raise RuntimeError(f"SOC API did not become healthy within {SOC_API_STARTUP_TIMEOUT}s")
+
+
+def run_soc_via_api(job_id, json_path, docx_path, run_name, timeout):
+    """The documented path (FR1, Table 4): POST the real findings straight
+    to the SOC agent's own HTTP API instead of invoking run_soc.py as a
+    direct local subprocess. normalize_payload()'s claude_log_to_json
+    branch accepts this repo's real findings schema as-is - no separate
+    conversion needed here. Same external contract as run_soc_local(): on
+    return, docx_path holds a real, non-empty DOCX, or this raised."""
+    _ensure_soc_api_running()
+    token = _ensure_soc_api_token()
+
+    with open(json_path, "r", encoding="utf-8") as fh:
+        payload = json.load(fh)
+    payload["run_id"] = run_name
+
+    log(job_id, "cmd", f"{C.CYAN}POST {_soc_api_base_url()}/soc/intake{C.RESET}  (SOC HTTP API)")
+    resp = requests.post(f"{_soc_api_base_url()}/soc/intake", json=payload,
+                          headers={"X-API-Key": token}, timeout=timeout)
+    if resp.status_code != 200:
+        raise RuntimeError(f"SOC API /soc/intake returned {resp.status_code}: {resp.text[:300]}")
+    result = resp.json()
+    if not result.get("processed"):
+        raise RuntimeError(f"SOC API did not report the run as processed: {result}")
+
+    produced_docx = LOCAL_SOC_DIR / "reports" / "docx" / f"{run_name}_report.docx"
+    if not produced_docx.is_file() or produced_docx.stat().st_size == 0:
+        raise RuntimeError(f"SOC API reported success but no DOCX found at {produced_docx}")
+
+    os.makedirs(os.path.dirname(docx_path) or ".", exist_ok=True)
+    shutil.copyfile(produced_docx, docx_path)
+    log(job_id, "ok", f"{C.BGREEN}SOC API produced and delivered {produced_docx.name}{C.RESET}")
+
+
 def run_soc_local(job_id, json_path, docx_path, timeout):
     """Mirror build_remote_soc_command's own fallback sequence (try an exact
     output path, then json-only, then bare, then scan for a new/the latest
@@ -636,12 +741,17 @@ def run_soc_local(job_id, json_path, docx_path, timeout):
         return
     if len(candidates) > 1:
         raise RuntimeError(f"SOC report ambiguity: {len(candidates)} new DOCX files in {reports_dir}")
-    if ALLOW_REMOTE_LATEST_FALLBACK and reports_dir.is_dir():
-        all_docx = sorted(reports_dir.glob("*.docx"), key=lambda p: p.stat().st_mtime, reverse=True)
-        if all_docx:
-            shutil.copyfile(all_docx[0], docx_path)
-            log(job_id, "warn", f"Latest-fallback: copied {all_docx[0]} -> {docx_path}")
-            return
+    # Deliberately no "grab whatever DOCX is newest in the folder, however
+    # old" fallback here, unlike the remote/SSH path this mirrors. There,
+    # ALLOW_REMOTE_LATEST_FALLBACK recovers from a genuine rsync/filename
+    # race against a file we know was just produced somewhere else. Here,
+    # on the SAME machine, with an exact known docx_path, a failure means
+    # nothing new was produced at all (e.g. DeepSeek itself was down for
+    # every retry) - so "latest in the folder" is just some earlier run's
+    # unrelated report. Silently handing that back as if it were this run's
+    # own analysis is worse than an honest failure: confirmed for real when
+    # a DeepSeek outage made this exact fallback deliver target4_run3's old
+    # report for a live 10.129.246.114 run.
     raise RuntimeError("Local SOC run did not produce a DOCX report at the expected path.")
 
 
@@ -1652,7 +1762,11 @@ def assessment_pipeline(job_id, target, mode, model=None, instruction=None, time
             threading.Thread(target=_stage_heartbeat,
                               args=(job_id, STAGE_SOC_RUN, stop_event, 92, 10), daemon=True).start()
             try:
-                run_soc_local(job_id, job_json_path, expected_docx_path, timeout=SOC_TIMEOUT)
+                try:
+                    run_soc_via_api(job_id, job_json_path, expected_docx_path, run_name, timeout=SOC_TIMEOUT)
+                except Exception as api_exc:
+                    log(job_id, "warn", f"SOC HTTP API path failed ({api_exc}); falling back to the direct local call.")
+                    run_soc_local(job_id, job_json_path, expected_docx_path, timeout=SOC_TIMEOUT)
             finally:
                 stop_event.set()
         log(job_id, "ok", f"{C.BGREEN}STEP 4 - SOC report generated{C.RESET}")
