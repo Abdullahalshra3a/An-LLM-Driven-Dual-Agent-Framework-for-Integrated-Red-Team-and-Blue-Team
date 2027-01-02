@@ -1216,18 +1216,26 @@ def validate_json_file(filepath, job_id):
     return data
 
 
-def safe_filename(value, max_len=80):
+def safe_filename(value, max_len=80, fallback="target"):
     safe = "".join(ch if ch.isalnum() or ch in ("-", "_", ".") else "_" for ch in str(value))
-    return safe.strip("._")[:max_len] or "target"
+    return safe.strip("._")[:max_len] or fallback
 
 
-def local_job_artifacts(job_id, target):
+def local_job_artifacts(job_id, target, run_label=None):
     """Same out_dir layout run_one.sh already uses for every CLI run
     (run.log, meta.json, session.json, workspace/, container_tmp/), under
-    results/ next to the 12 official runs, plus findings.json from STEP 2."""
+    results/ next to the 12 official runs, plus findings.json from STEP 2.
+
+    run_label is an optional user-chosen name (from the GUI's Advanced
+    Options). It is appended to the auto-generated name rather than
+    replacing it, so the result is still unique (job_id short suffix) and
+    still recognised as GUI-sourced (gui_ prefix) by _scan_runs()."""
     safe = safe_filename(target)
     short = job_id[:8]
     run_name = f"gui_{safe}_{short}"
+    safe_label = safe_filename(run_label, max_len=40, fallback="") if run_label else ""
+    if safe_label:
+        run_name = f"{run_name}_{safe_label}"
     out_dir = os.path.join(RESULTS_ROOT, run_name)
     log_path = os.path.join(out_dir, "run.log")
     # Run-specific name, not a bare "findings.json": run_soc.py derives its
@@ -1305,10 +1313,10 @@ def path_is_inside(path, directory):
         return False
 
 # PIPELINE
-def assessment_pipeline(job_id, target, mode, model=None, instruction=None, timeout_seconds=None):
+def assessment_pipeline(job_id, target, mode, model=None, instruction=None, timeout_seconds=None, run_label=None):
     timeout_seconds = timeout_seconds or PENTEST_TIMEOUT
     try:
-        run_name, out_dir, job_log_path, job_json_path, expected_docx_path, remote_docx_path, report_filename = local_job_artifacts(job_id, target)
+        run_name, out_dir, job_log_path, job_json_path, expected_docx_path, remote_docx_path, report_filename = local_job_artifacts(job_id, target, run_label=run_label)
         with JOBS_LOCK:
             jobs[job_id].update({
                 "status": "running",
@@ -1933,7 +1941,7 @@ FRONTEND_HTML = f"""<!DOCTYPE html>
         Launch
       </button>
     </div>
-    <button class="adv-toggle" id="advToggleBtn" onclick="toggleAdvanced()">+ Advanced options (instruction, model, timeout)</button>
+    <button class="adv-toggle" id="advToggleBtn" onclick="toggleAdvanced()">+ Advanced options (instruction, model, timeout, custom name)</button>
     <div class="adv-fields" id="advFields">
       <div>
         <label for="instructionInput">Custom instruction / hint for this target (optional)</label>
@@ -1946,6 +1954,10 @@ FRONTEND_HTML = f"""<!DOCTYPE html>
       <div>
         <label for="timeoutInput">Timeout, minutes (optional, 1-300)</label>
         <input id="timeoutInput" type="number" min="1" max="300" placeholder="40" autocomplete="off"/>
+      </div>
+      <div>
+        <label for="runLabelInput">Custom results name (optional)</label>
+        <input id="runLabelInput" type="text" maxlength="40" placeholder="e.g. test_run_1" autocomplete="off"/>
       </div>
     </div>
     <div class="error-banner" id="startErrorBanner"></div>
@@ -2225,7 +2237,7 @@ function toggleAdvanced() {{
   const el = document.getElementById('advFields');
   const open = el.classList.toggle('open');
   document.getElementById('advToggleBtn').textContent =
-    (open ? '- Hide' : '+ Advanced') + ' options (instruction, model, timeout)';
+    (open ? '- Hide' : '+ Advanced') + ' options (instruction, model, timeout, custom name)';
 }}
 
 async function startAssessment() {{
@@ -2235,10 +2247,12 @@ async function startAssessment() {{
   const instruction = document.getElementById('instructionInput').value.trim();
   const model = document.getElementById('modelInput').value.trim();
   const timeoutRaw = document.getElementById('timeoutInput').value.trim();
+  const runLabel = document.getElementById('runLabelInput').value.trim();
   const body = {{ target, mode: 'ip' }};
   if (instruction) body.instruction = instruction;
   if (model) body.model = model;
   if (timeoutRaw) body.timeout_minutes = parseInt(timeoutRaw, 10);
+  if (runLabel) body.run_label = runLabel;
 
   clearError();
   ['downloadRow', 'evidenceRow', 'busyBanner'].forEach(id => {{
@@ -2772,34 +2786,43 @@ def index():
 
 
 MAX_INSTRUCTION_LEN = int(os.environ.get("MAX_INSTRUCTION_LEN", "2000"))
+MAX_RUN_LABEL_LEN = 40
 MODEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._\-]{1,80}$")
 
 
 def _validate_optional_overrides(data):
     """Optional per-run overrides for the run_one.sh knobs that used to be
-    CLI-only (instruction hint, model, duration). None of these are required;
-    leaving them out reproduces the exact previous default behaviour."""
+    CLI-only (instruction hint, model, duration, custom results name). None
+    of these are required; leaving them out reproduces the exact previous
+    default behaviour."""
     model = data.get("model")
     if model is not None:
         model = str(model).strip()
         if model and not MODEL_RE.fullmatch(model):
-            return None, None, None, "Model must be a short alphanumeric identifier (e.g. claude-sonnet-5-6)."
+            return None, None, None, None, "Model must be a short alphanumeric identifier (e.g. claude-sonnet-5-6)."
     instruction = data.get("instruction")
     if instruction is not None:
         instruction = str(instruction).strip()
         if _has_control_chars(instruction.replace("\n", " ").replace("\t", " ")):
-            return None, None, None, "Instruction contains invalid control characters."
+            return None, None, None, None, "Instruction contains invalid control characters."
         if len(instruction) > MAX_INSTRUCTION_LEN:
-            return None, None, None, f"Instruction is too long (max {MAX_INSTRUCTION_LEN} characters)."
+            return None, None, None, None, f"Instruction is too long (max {MAX_INSTRUCTION_LEN} characters)."
     timeout_minutes = data.get("timeout_minutes")
     if timeout_minutes is not None:
         try:
             timeout_minutes = int(timeout_minutes)
         except (TypeError, ValueError):
-            return None, None, None, "timeout_minutes must be a whole number."
+            return None, None, None, None, "timeout_minutes must be a whole number."
         if not (1 <= timeout_minutes <= 300):
-            return None, None, None, "timeout_minutes must be between 1 and 300."
-    return model or None, instruction or None, timeout_minutes, None
+            return None, None, None, None, "timeout_minutes must be between 1 and 300."
+    run_label = data.get("run_label")
+    if run_label is not None:
+        run_label = str(run_label).strip()
+        if _has_control_chars(run_label):
+            return None, None, None, None, "Custom name contains invalid control characters."
+        if len(run_label) > MAX_RUN_LABEL_LEN:
+            return None, None, None, None, f"Custom name is too long (max {MAX_RUN_LABEL_LEN} characters)."
+    return model or None, instruction or None, timeout_minutes, run_label or None, None
 
 
 @app.route("/api/start", methods=["POST"])
@@ -2814,7 +2837,7 @@ def api_start():
     if target_error:
         return jsonify({"error": target_error}), 400
 
-    model, instruction, timeout_minutes, override_error = _validate_optional_overrides(data)
+    model, instruction, timeout_minutes, run_label, override_error = _validate_optional_overrides(data)
     if override_error:
         return jsonify({"error": override_error}), 400
     timeout_seconds = (timeout_minutes * 60) if timeout_minutes else PENTEST_TIMEOUT
@@ -2847,7 +2870,7 @@ def api_start():
     threading.Thread(
         target=assessment_pipeline,
         args=(job_id, target, mode),
-        kwargs={"model": model, "instruction": instruction, "timeout_seconds": timeout_seconds},
+        kwargs={"model": model, "instruction": instruction, "timeout_seconds": timeout_seconds, "run_label": run_label},
         daemon=True, name=f"assessment-{job_id[:8]}",
     ).start()
 
