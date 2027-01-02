@@ -9,7 +9,7 @@
 [![PentestGPT](https://img.shields.io/badge/PentestGPT-v1.0.0%20pinned-critical)](#install-pentestgpt-first)
 ![Status](https://img.shields.io/badge/status-research%20project-informational)
 
-[Demo Video](assets/demo.mp4) · [Quick Start](#quick-start-single-machine) · [Web UI](#web-ui-deployment) · [Troubleshooting](#troubleshooting)
+[Demo Video](https://drive.google.com/file/d/1JzSdEogqXv92xyeDpGNqLEWPkdvXbERF/view?usp=sharing) · [Quick Start](#quick-start-single-machine) · [Web UI](#web-ui-deployment) · [Troubleshooting](#troubleshooting)
 
 </div>
 
@@ -450,6 +450,6 @@ collect_results.sh       …summarize all runs
 
 <div align="center">
 
-[Demo Video](assets/demo.mp4)
+[Demo Video](https://drive.google.com/file/d/1JzSdEogqXv92xyeDpGNqLEWPkdvXbERF/view?usp=sharing)
 
 </div>
