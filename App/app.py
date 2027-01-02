@@ -833,6 +833,165 @@ def _format_run_log_line(raw_line):
     return "out", line
 
 
+def _read_json_safe(path):
+    if not path:
+        return None
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            return json.load(fh)
+    except Exception:
+        return None
+
+
+def _build_log_steps(log_path):
+    """Replay run.log through the exact same tagger the live terminal uses
+    (_format_run_log_line) and group it into the units PentestGPT itself
+    worked in: whatever it narrated ([INFO]) right before an action, paired
+    with the action it then took (the [TOOL] command). A [FLAG] capture is
+    its own milestone event in the same chronological sequence, not a
+    separate list, so the story reads in the order it actually happened.
+    Returns (events, done_lines, trailing_text); never raises - a missing or
+    unreadable log just yields an empty narrative, not a pipeline error."""
+    events = []
+    done_lines = []
+    pending = []
+    try:
+        with open(log_path, "r", encoding="utf-8", errors="replace") as fh:
+            raw_lines = fh.readlines()
+    except (FileNotFoundError, TypeError):
+        return events, done_lines, ""
+
+    for raw_line in raw_lines:
+        formatted = _format_run_log_line(raw_line)
+        if not formatted:
+            continue
+        level, text = formatted
+        if level == "tool":
+            events.append({"type": "tool", "reasoning": "\n".join(pending).strip(), "detail": text})
+            pending = []
+        elif level == "flag":
+            events.append({"type": "flag", "reasoning": "\n".join(pending).strip(), "detail": text})
+            pending = []
+        elif level == "ok":
+            if text:
+                done_lines.append(text)
+        elif text:
+            pending.append(text)
+
+    trailing = "\n".join(pending).strip()
+    return events, done_lines, trailing
+
+
+def _render_attack_narrative_md(run_name, target, meta, findings, events, done_lines, trailing):
+    """Compose the actual Markdown: a condensed summary (pulled straight from
+    the STEP 2 findings, once they exist - no separate LLM call needed, that
+    narrative is already written) followed by the literal, chronological
+    observation/reasoning -> decision trace straight out of run.log."""
+    L = []
+    L.append(f"# Attack Narrative — {run_name}")
+    L.append("")
+    L.append(f"- **Target:** {target}")
+    if meta:
+        elapsed = meta.get("elapsed_seconds")
+        elapsed_str = f"{elapsed // 60}m {elapsed % 60}s" if isinstance(elapsed, int) else "?"
+        L.append(f"- **Status:** {meta.get('status', '?')}  (exit_code={meta.get('exit_code', '?')}, timed_out={meta.get('timed_out', '?')})")
+        L.append(f"- **Started:** {meta.get('start_utc', '?')}    **Ended:** {meta.get('end_utc', '?')}    **Duration:** {elapsed_str}")
+        L.append(f"- **Tool calls:** {meta.get('tool_calls', '?')}    **Flags captured:** {meta.get('flags_captured', '?')}    "
+                  f"**Cost:** ${meta.get('cost_usd', '?')}    **Watchdog auto-kills:** {meta.get('watchdog_auto_kills', '?')}")
+    else:
+        L.append("- **Status:** _(meta.json not available for this run)_")
+    L.append("")
+
+    L.append("## Summary")
+    L.append("")
+    if findings:
+        L.append(f"**Verdict:** {findings.get('verdict', '?')}  |  **Confidence:** {findings.get('confidence', '?')}")
+        L.append("")
+        L.append(f"**Attack outcome:** {findings.get('attack_outcome', '?')}")
+        L.append("")
+        if findings.get("likely_vulnerability"):
+            L.append(f"**Likely vulnerability:** {findings['likely_vulnerability']}")
+            L.append("")
+        if findings.get("evidence_summary"):
+            L.append(findings["evidence_summary"])
+            L.append("")
+        if findings.get("why_it_matters"):
+            L.append(f"**Why it matters:** {findings['why_it_matters']}")
+            L.append("")
+        exploit_steps = findings.get("exploitation_steps")
+        if exploit_steps:
+            L.append("**High-level exploitation steps (from automated analysis):**")
+            L.append("")
+            for i, s in enumerate(exploit_steps, 1):
+                L.append(f"{i}. {s}")
+            L.append("")
+    else:
+        L.append("_(structured findings not available for this run — STEP 2 may not have completed)_")
+        L.append("")
+
+    L.append("## Step-by-step: what PentestGPT observed/reasoned, and what it decided")
+    L.append("")
+    L.append("_PentestGPT's own narrated text (its [INFO] lines) is shown as \"Observation / "
+              "reasoning\"; it does not always narrate before acting, so some steps have none. "
+              "\"Decision\" is the exact command it then ran, straight from run.log._")
+    L.append("")
+    if not events:
+        L.append("_(no tool calls were captured in run.log for this run)_")
+        L.append("")
+    step_no = 0
+    for ev in events:
+        if ev["type"] == "flag":
+            L.append("### 🚩 FLAG CAPTURED")
+            L.append("")
+            if ev["reasoning"]:
+                L.append(f"**Observation / reasoning leading up to this:**  \n{ev['reasoning']}")
+                L.append("")
+            L.append(f"**Flag:**\n```\n{ev['detail']}\n```")
+            L.append("")
+        else:
+            step_no += 1
+            reasoning = ev["reasoning"] or "_(no reasoning narrated before this action)_"
+            L.append(f"### Step {step_no}")
+            L.append("")
+            L.append(f"**Observation / reasoning:**  \n{reasoning}")
+            L.append("")
+            L.append(f"**Decision — command run:**\n```\n{ev['detail']}\n```")
+            L.append("")
+
+    if trailing:
+        L.append("## Final remarks")
+        L.append("")
+        L.append(trailing)
+        L.append("")
+
+    if done_lines:
+        L.append("## Outcome")
+        L.append("")
+        for d in done_lines:
+            L.append(f"- {d}")
+        L.append("")
+
+    return "\n".join(L)
+
+
+def _build_attack_narrative(run_name, target, out_dir, log_path, json_path):
+    """Produce one clearly-named Markdown file per job - results/<run_name>/
+    <run_name>_narrative.md - combining the condensed findings summary with
+    the literal observation/reasoning -> decision trace. Always attempted,
+    even for a run that failed or timed out, as long as run.log has
+    something in it; written straight into out_dir, so it rides along for
+    free in the existing evidence zip. Never raises: a problem building this
+    extra file must never affect the job's own reported status."""
+    meta = _read_json_safe(os.path.join(out_dir, "meta.json"))
+    findings = _read_json_safe(json_path)
+    events, done_lines, trailing = _build_log_steps(log_path)
+    content = _render_attack_narrative_md(run_name, target, meta, findings, events, done_lines, trailing)
+    narrative_path = os.path.join(out_dir, f"{run_name}_narrative.md")
+    with open(narrative_path, "w", encoding="utf-8") as fh:
+        fh.write(content)
+    return narrative_path
+
+
 def _run_one_live_monitor(job_id, out_dir, log_path, stop_event, interval=6):
     """While run_one.sh executes: (1) tail run.log for any new lines and push
     each one, nicely formatted, straight to the browser terminal - this is
@@ -1315,6 +1474,11 @@ def path_is_inside(path, directory):
 # PIPELINE
 def assessment_pipeline(job_id, target, mode, model=None, instruction=None, timeout_seconds=None, run_label=None):
     timeout_seconds = timeout_seconds or PENTEST_TIMEOUT
+    # Set before the try block so the finally clause below can always check
+    # them safely, even if the pipeline fails before local_job_artifacts()
+    # itself ever runs (e.g. the machine-busy path).
+    run_name = out_dir = job_log_path = job_json_path = None
+    narrative_built = False
     try:
         run_name, out_dir, job_log_path, job_json_path, expected_docx_path, remote_docx_path, report_filename = local_job_artifacts(job_id, target, run_label=run_label)
         with JOBS_LOCK:
@@ -1439,6 +1603,18 @@ def assessment_pipeline(job_id, target, mode, model=None, instruction=None, time
         log(job_id, "info", f"SOC mode for this run: {C.BYELLOW}{soc_mode}{C.RESET}"
             + (f" ({SOC_USER}@{SOC_HOST})" if soc_mode == "remote" else f" ({LOCAL_SOC_DIR})"))
 
+        # Build the narrative here, not only in the finally block below:
+        # local SOC mode's own run_soc.py *moves* (not copies) job_json_path
+        # into Soc Side/samples/processed/ once STEP 4 runs, so by the time
+        # the finally clause would otherwise run this, the findings this
+        # narrative's summary depends on would already be gone from here.
+        try:
+            narrative_path = _build_attack_narrative(run_name, target, out_dir, job_log_path, job_json_path)
+            log(job_id, "ok", f"{C.BGREEN}Attack narrative ready: {os.path.basename(narrative_path)}{C.RESET}")
+            narrative_built = True
+        except Exception as narrative_exc:
+            log(job_id, "warn", f"Could not build attack narrative file (non-fatal): {narrative_exc}")
+
         # -- STEP 3 -- rsync JSON -> SOC (remote mode only) ---------------------
         log(job_id, "step", f"{C.BOLD}STEP 3/5{C.RESET} - Sending JSON to SOC")
         if soc_mode == "remote":
@@ -1522,6 +1698,19 @@ def assessment_pipeline(job_id, target, mode, model=None, instruction=None, time
             snapshot = dict(jobs[job_id])
         _sse_push(job_id, snapshot)
         persist_jobs()
+
+    finally:
+        # Fallback only: the success path already built this right after
+        # STEP 2, while job_json_path still pointed at real findings (see
+        # the comment there). This just covers a run that never got that
+        # far - STEP 1 itself failed or timed out - so there is still a
+        # narrative file, built from whatever run.log holds, even then.
+        if not narrative_built and out_dir and job_log_path and os.path.isfile(job_log_path):
+            try:
+                narrative_path = _build_attack_narrative(run_name, target, out_dir, job_log_path, job_json_path)
+                log(job_id, "ok", f"{C.BGREEN}Attack narrative ready: {os.path.basename(narrative_path)}{C.RESET}")
+            except Exception as narrative_exc:
+                log(job_id, "warn", f"Could not build attack narrative file (non-fatal): {narrative_exc}")
 
 # EMBEDDED FRONTEND HTML
 # Stage config is injected as JSON so the JS is always in sync with Python constants.
@@ -2982,8 +3171,9 @@ def api_download(job_id):
 def api_evidence(job_id):
     """Download the full raw-evidence bundle run_one.sh captured for this job
     (run.log, meta.json, session.json, workspace/, container_tmp/, findings.json
-    if STEP 2 already ran) - available as soon as STEP 1 finishes, independent
-    of whether the later SOC steps succeed."""
+    if STEP 2 already ran, and the auto-generated <run_name>_narrative.md) -
+    available as soon as STEP 1 finishes, independent of whether the later
+    SOC steps succeed."""
     with JOBS_LOCK:
         job = jobs.get(job_id)
         if not job:
