@@ -9,7 +9,7 @@
 [![PentestGPT](https://img.shields.io/badge/PentestGPT-v1.0.0%20pinned-critical)](#install-pentestgpt-first)
 ![Status](https://img.shields.io/badge/status-research%20project-informational)
 
-[Demo Video](https://youtu.be/Io2q2XuLgVI) · [Quick Start](#quick-start-single-machine) · [Full Deployment](#full-deployment-two-machines--web-ui) · [Troubleshooting](#troubleshooting)
+[Demo Video](assets/demo.mp4) · [Quick Start](#quick-start-single-machine) · [Web UI](#web-ui-deployment) · [Troubleshooting](#troubleshooting)
 
 </div>
 
@@ -75,16 +75,18 @@ flowchart TB
     subgraph STAGE2["② LOG → JSON — Conversion"]
         direction TB
         AGENT2["🤖 <b>claude-haiku-4-5-20251001</b><br/><code>claude_log_to_json.py</code>"]
-        FALLBACK["⚠️ Regex fallback<br/><i>(only if the API call itself fails)</i><br/>→ honest 'Not Assessed' values<br/>+ last 1500 chars of the log"]
+        RETRY2["🔁 Retry/backoff<br/>5 attempts on 429/5xx/timeout<br/>(no retry on a non-transient error, e.g. 401)"]
+        FALLBACK["⚠️ Regex fallback<br/><i>(only once retries are exhausted)</i><br/>→ honest 'Not Assessed' values<br/>+ last 1500 chars of the log"]
         OUT2["📋 findings.json<br/>verdict · CVE · evidence ·<br/>exploitation_steps · raw_log_excerpt"]
-        AGENT2 -- "API call succeeds" --> OUT2
-        AGENT2 -- "API call fails" --> FALLBACK --> OUT2
+        AGENT2 --> RETRY2
+        RETRY2 -- "succeeds" --> OUT2
+        RETRY2 -- "still fails" --> FALLBACK --> OUT2
     end
 
     subgraph STAGE3["③ SOC / BLUE TEAM — Security Analysis"]
         direction TB
         AGENT3["🤖 <b>DeepSeek V4.1 Flash</b><br/><code>run_soc.py</code>"]
-        RETRY["🔁 Retry/backoff<br/>5 attempts on 503 / 429 / timeout"]
+        RETRY["🔁 Retry/backoff<br/>8 attempts on 503 / 429 / timeout"]
         OUT3A["JSON report"]
         OUT3B["Markdown report"]
         OUT3C["📝 DOCX report<br/><code>render_docx_report.py</code>"]
@@ -122,7 +124,7 @@ flowchart TB
     classDef final fill:#C00000,color:#fff,stroke:#600000,stroke-width:2px
 
     class AGENT1,AGENT2,AGENT3 model
-    class LOCK,CLEAN,DOCKER,WATCHDOG,TIMEOUT,RETRY,FALLBACK infra
+    class LOCK,CLEAN,DOCKER,WATCHDOG,TIMEOUT,RETRY,RETRY2,FALLBACK infra
     class OUT1A,OUT1B,OUT1C,OUT2,OUT3A,OUT3B,OUT3C,CSV,EXCEL,SPECS data
     class WATCH,DASH mon
     class ZIP final
@@ -222,50 +224,118 @@ bash collect_results.sh && cat results/summary.csv
 
 > The terminal running `run_one.sh` stays silent until the whole run finishes — output goes to `run.log`, not the screen. That's expected; watch a second terminal instead.
 
-> Sanity-check every SOC report against `meta.json`'s `flags_captured` — check `_metadata.analysis_source` in the converted JSON: if it says `"regex_fallback"`, the SOC model only saw the log's last 1500 characters, not the full run.
+> Sanity-check every SOC report against `meta.json`'s `flags_captured` — check `_metadata.analysis_source` in the converted JSON: `"claude"` means a full, real analysis; `"regex_fallback"` means `claude_log_to_json.py` exhausted its own retries and the SOC model only saw the log's last 1500 characters, not the full run. This was confirmed happening for real on a batch of runs (a then-missing retry loop, then an output-length cap that truncated Claude's own response) — both are fixed, but the check itself is still worth keeping as a habit.
 
 ---
 
-## Full Deployment (two machines + web UI)
+## Web UI Deployment
 
 <details>
-<summary><kbd>▶ CLICK TO EXPAND</kbd> &nbsp; <b>🏗️ Original Two-Machine Flask Design</b></summary>
+<summary><kbd>▶ CLICK TO EXPAND</kbd> &nbsp; <b>🖥️ Flask Web UI — Local SOC Mode (recommended) or Two Machines</b></summary>
 
-### Architecture
+### Two ways to run the SOC (Blue Team) side
+
+| | **Local SOC mode** (recommended — what this project's own results were produced with) | **Remote SOC mode** (original two-machine design) |
+|---|---|---|
+| Machines | One | Two (Pentest machine + SOC machine) |
+| SOC analysis runs | Directly on this machine, via `Soc Side/run_soc.py` | Over SSH, on a separate machine |
+| Transport between the two agents | A direct local call (and an HTTP API — see below) | rsync + SSH, over Tailscale |
+| Selected with | `SOC_MODE=local`, or just leave it unset — `auto` picks local whenever the remote `SOC_*` variables below aren't configured | `SOC_MODE=remote`, plus every `SOC_*` variable below |
+
+Both modes produce the exact same `findings.json` → DOCX pipeline; only how the two agents reach each other differs. Start with local mode unless you specifically need two separate machines.
+
+### Architecture (local SOC mode)
 
 ```text
 User enters target (web UI) → Flask validates → PentestGPT runs in Docker
-    → raw log → Claude converts to JSON → rsync/SSH to SOC machine
-    → SOC Agent analyzes → DOCX report → back to Flask → user downloads
+    → raw log → Claude converts to JSON → SOC agent analyzes, on this machine
+    → DOCX + narrative.md → back to Flask → user downloads
 ```
 
-### Requirements (both machines)
+### Requirements
 
-4+ CPU cores, 8+ GB RAM, 50+ GB storage · Kali/Ubuntu 22.04+ (or WSL2) · Python 3, Git, Docker, Docker Compose, Tailscale, OpenSSH, rsync.
+4+ CPU cores, 8+ GB RAM, 50+ GB storage · Kali/Ubuntu 22.04+ (or WSL2) · Python 3, Git, Docker, Docker Compose.
+(Remote SOC mode additionally needs Tailscale, OpenSSH, and rsync on both machines — see that section below.)
 
-### Pentest machine
+### Setup
 
 ```bash
 python3 -m venv venv && source venv/bin/activate
 pip install flask flask-cors requests python-dotenv anthropic python-docx
-chmod +x "Pentest side/run_pentest.sh" "Pentest side/send_json_to_soc.py" "Pentest side/claude_log_to_json.py"
+chmod +x run_one.sh watch_run.sh live_dashboard.sh collect_results.sh "Pentest side/claude_log_to_json.py"
+
+cd "Soc Side" && python3 -m venv .venv && source .venv/bin/activate && pip install -r requirements.txt && deactivate && cd ..
 ```
 
-Create `.env` in the project root:
+Create `.env` in the project root — local mode needs only the first line (the Anthropic key can also be set from the web UI's own **Settings** tab instead, see below):
 
 ```env
 ANTHROPIC_API_KEY=your_anthropic_api_key
+```
+
+Configure `Soc Side/.env` as in the Quick Start above (`DEEPSEEK_API_KEY` etc. — again, settable from the same **Settings** tab instead of by hand).
+
+### Run it
+
+> **⚠️ Security note:** by default, Flask binds to `0.0.0.0:5000` (reachable from any machine that can reach this host, not just `localhost`), CORS allows any origin (`origins: "*"`), and `/api/start` requires **no authentication at all** unless you set `APP_API_KEY`. Combined with `ALLOW_PRIVATE_TARGETS=1` by default, anyone who can reach the port can launch a real assessment against any target they choose, without going through you. Fine on a machine/network you control; set `APP_API_KEY` before exposing this more broadly.
+
+```bash
+source venv/bin/activate && set -a && source .env && set +a
+python3 App/app.py   # → http://127.0.0.1:5000
+```
+
+Open the web UI. Five tabs:
+
+| Tab | What it's for |
+|---|---|
+| **New Assessment** | Enter a target, launch, watch the live terminal (PentestGPT's own tool calls and reasoning, tagged and color-coded, not just a progress bar). Advanced Options let you override the instruction hint, model, and timeout, and give the run a custom name (e.g. `cap_run2`) instead of the auto-generated `gui_<target>_<job-id>`. |
+| **Runs History** | Every assessment under `results/` — the official CLI runs and every GUI-launched one alike — read straight off disk, never a separate database. |
+| **System Specs** | Runs `collect_specs.sh` on demand. |
+| **HTB VPN** | Upload an `.ovpn` config and connect/disconnect from the browser, without a separate terminal. |
+| **Settings** | Set the Anthropic key and the DeepSeek/SandBase key directly from the browser. "Use now" applies it to the running process immediately **and clears the field** — if you also want it saved to `.env` (survives a restart), type the key in again and click the line below the field (*"...also save it to .env"* — the whole line is clickable, not just an icon) instead of "Use now"; that one click does both. |
+
+Every run also gets **`<run_name>_narrative.md`** alongside the usual evidence (`run.log`, `meta.json`, `session.json`, `workspace/`): a human-readable play-by-play combining the SOC findings summary with the literal, chronological trace of what PentestGPT narrated right before each action, paired with the exact command it then ran — built straight from `run.log`, so it exists even for a run whose later SOC step failed.
+
+| Stage | Meaning |
+|---|---|
+| `pentest_running` → `structuring_findings` → `transmitting_soc` → `soc_analysis` → `fetching_report` → `completed` / `failed` | One pipeline run's lifecycle |
+
+```bash
+curl -X POST http://127.0.0.1:5000/api/start -H "Content-Type: application/json" -d '{"target":"authorized_ip","mode":"ip"}'
+curl http://127.0.0.1:5000/api/status/JOB_ID
+curl -OJ http://127.0.0.1:5000/api/download/JOB_ID
+```
+
+### How local mode actually talks to the SOC agent
+
+`App/app.py` reaches the SOC side two ways, in order, per run:
+
+1. **HTTP**, via `Soc Side/api/main.py` — a real FastAPI service exposing `/health`, `/soc/intake`, `/soc/runs`, `/soc/run/{id}/status`, `/soc/report/{id}`, and `/soc/report/{id}/markdown`. `app.py` launches it automatically on first use if nothing answers `/health` yet, and reuses it for every run after that.
+2. If the HTTP call fails for any reason, it **falls back** to calling `Soc Side/run_soc.py` as a direct local subprocess — the same mechanism every official CLI result was produced with, before this HTTP layer existed.
+
+This ordering can never make a run less reliable than calling `run_soc.py` directly — only, when the HTTP path succeeds, more explicit about where the SOC agent's own API boundary actually is.
+
+<details>
+<summary><b>Remote SOC mode (original two-machine design) — click to expand</b></summary>
+<br>
+
+Needs, on top of the common setup above: Tailscale, OpenSSH, and rsync on both machines.
+
+#### Pentest machine — additional `.env` values
+
+```env
 SOC_USER=soc_machine_username
 SOC_HOST=soc_machine_tailscale_ip
 SOC_BASE_DIR=/home/SOC_USER/soc_side
 SOC_SAMPLES_DIR=/home/SOC_USER/soc_side/samples
 SOC_REPORTS_DIR=/home/SOC_USER/soc_side/reports/docx
 SOC_RUN_SCRIPT=/home/SOC_USER/soc_side/run_soc.py
+SOC_MODE=remote
 ```
 
 **Verify `App/app.py`'s own hardcoded path variables** (`PENTEST_SCRIPT`, `JSON_CONVERTER`, `GENERATED_LOGS_DIR`, `REPORT_LOCAL_DIR`, `SOC_*`) match the `.env` values above. `preflight_checks()` validates all of this before a run starts: it names exactly which `SOC_*` variables are still placeholder values, and SSHes into the SOC machine to confirm it's reachable and that `DEEPSEEK_API_KEY` is actually configured there — so a misconfiguration now fails immediately at `/api/start` instead of silently surfacing after a ~40-minute PentestGPT run.
 
-### SOC machine
+#### SOC machine
 
 ```bash
 sudo apt install -y python3 python3-venv openssh-server rsync git
@@ -276,7 +346,7 @@ mkdir -p samples logs/intake reports/{json,md,docx} public_reports
 ```
 Configure `Soc Side/.env` as in the Quick Start above.
 
-### Connect the two machines
+#### Connect the two machines
 
 ```bash
 # Both machines:
@@ -288,7 +358,9 @@ ssh-keygen -t ed25519
 ssh-copy-id SOC_USER@SOC_TAILSCALE_IP
 ```
 
-### Test every stage before the full pipeline
+#### Test every stage before the full pipeline
+
+This uses `Pentest side/run_pentest.sh`, **not** `run_one.sh` — the two are deliberately different. `run_pentest.sh` is a one-time, manual bootstrap-and-smoke-test script: it runs `make config`, brings the Docker container up from cold, and runs a single basic assessment with none of `run_one.sh`'s production hardening (no lock, no watchdog, no evidence capture). Use it once here to confirm PentestGPT itself works; every real assessment afterwards — CLI or GUI — goes through `run_one.sh` instead, which assumes the container is already up and adds the lock/watchdog/timeout/evidence-capture layer described in the architecture diagram above.
 
 ```bash
 docker exec pentestgpt pentestgpt --version          # 1.0.0
@@ -300,26 +372,9 @@ ssh "$SOC_USER@$SOC_HOST" "cd 'Soc Side' && source .venv/bin/activate && python3
 rsync -av "$SOC_USER@$SOC_HOST:$SOC_REPORTS_DIR/" reports/
 ```
 
-### Run it
+In remote mode, `App/app.py` transfers the structured JSON to the SOC machine via rsync/SSH instead of the local HTTP API, and fetches the finished DOCX back the same way.
 
-> **⚠️ Security note:** by default, Flask binds to `0.0.0.0:5000` (reachable from any machine that can reach this host — e.g. anyone else on the same Tailscale network, not just `localhost`), CORS allows any origin (`origins: "*"`), and `/api/start` requires **no authentication at all** unless you set `APP_API_KEY`. Combined with `ALLOW_PRIVATE_TARGETS=1` by default, anyone who can reach the port can launch a real assessment against any target they choose, without going through you. This is acceptable on an isolated Tailscale network you control, but set `APP_API_KEY` (and restrict Tailscale ACLs) before running this anywhere less trusted.
-
-```bash
-source venv/bin/activate && set -a && source .env && set +a
-python3 App/app.py   # → http://127.0.0.1:5000
-```
-
-Open the web UI → enter an authorized target → launch → the report downloads when ready.
-
-| Stage | Meaning |
-|---|---|
-| `pentest_running` → `securing_log` → `structuring_findings` → `transmitting_soc` → `soc_analysis` → `fetching_report` → `completed` / `failed` | One pipeline run's lifecycle |
-
-```bash
-curl -X POST http://127.0.0.1:5000/api/start -H "Content-Type: application/json" -d '{"target":"authorized_ip","mode":"ip"}'
-curl http://127.0.0.1:5000/api/status/JOB_ID
-curl -OJ http://127.0.0.1:5000/api/download/JOB_ID
-```
+</details>
 
 </details>
 
@@ -328,7 +383,7 @@ curl -OJ http://127.0.0.1:5000/api/download/JOB_ID
 ## Troubleshooting
 
 <details>
-<summary><kbd>▶ CLICK TO EXPAND</kbd> &nbsp; <b>🔧 17 Known Issues and Fixes</b></summary>
+<summary><kbd>▶ CLICK TO EXPAND</kbd> &nbsp; <b>🔧 19 Known Issues and Fixes</b></summary>
 
 **PentestGPT / Docker**
 - **`No rule to make target 'config'` / `command not found` / exit 127** — wrong PentestGPT version; re-pin `v1.0.0` with `git archive` (see the box above), verify with `docker exec pentestgpt pentestgpt --version`.
@@ -341,14 +396,15 @@ curl -OJ http://127.0.0.1:5000/api/download/JOB_ID
 - **Terminal looks "stuck" with no output** — expected; `run_one.sh` writes to `run.log`, not the screen. Watch with `watch_run.sh` or `tail -f`.
 - **Truly zero output for 60+ seconds** — the model may be mid-generation on a long first turn (still billing). Safe to `Ctrl+C`, delete the run folder, and relaunch.
 - **`ModuleNotFoundError`** — activate the right venv: `source venv/bin/activate` (Pentest-side) or `source "Soc Side"/.venv/bin/activate` (SOC-side).
-- **DeepSeek 503 "overloaded"** — usually transient; the client already retries 5× with backoff.
-- **SOC report looks wrong (e.g. "recon only" despite a captured flag)** — check `_metadata.analysis_source` in the converted JSON; `"regex_fallback"` means the SOC model only saw the log's last 1500 characters.
+- **DeepSeek 503 "overloaded"** — usually transient; the client already retries 8× with backoff (up to 60s between attempts) before giving up.
+- **SOC report looks wrong (e.g. "recon only" despite a captured flag)** — check `_metadata.analysis_source` in the converted JSON; `"regex_fallback"` means `claude_log_to_json.py` exhausted its own 5 retries and the SOC model only saw the log's last 1500 characters, not the full run. This should now be rare rather than the norm — see the next item.
+- **`claude_log_to_json.py` logs "Claude did not return valid JSON" / "Unterminated string..."** — the model's structured response was cut off before it could close the JSON (confirmed happening on real, detailed attacks). Already fixed by raising `max_tokens` from 2000 to 4096; an unusually long/complex attack could in principle still hit this, in which case it falls back to the regex parser as above rather than crashing the run.
 
 **Git / GitHub**
 - **`git push` rejected: "would publish a private email address" (GH007)** — your GitHub email is private; use `git config --global user.email "<ID>+<username>@users.noreply.github.com"` (get ID/username via `gh api user --jq '.id, .login'`), then `git commit --amend --reset-author --no-edit`.
 - **`git push` keeps asking for username/password** — `gh auth login` then `gh auth setup-git`.
 
-**Full Deployment only (Flask/SSH/rsync)**
+**Remote SOC mode only (SSH/rsync)**
 - **Flask says the converter/script file is missing** — check real filenames vs. `app.py`'s hardcoded paths (zip exports sometimes add `(1)`/`(2)` suffixes).
 - **SSH connection fails** — `tailscale status` → `ping "$SOC_HOST"` → `ssh "$SOC_USER@$SOC_HOST"`.
 - **rsync fails** — confirm `rsync --version` on both machines; test a manual transfer first.
@@ -363,18 +419,26 @@ curl -OJ http://127.0.0.1:5000/api/download/JOB_ID
 ## Project Structure
 
 ```text
-App/                     Flask web interface (Full Deployment)
-Pentest side/             run_pentest.sh · claude_log_to_json.py · send_json_to_soc.py
-Soc Side/                 SOC analyzer · run_soc.py · requirements.txt · .env (you create)
-run_one.sh                Quick Start: run one assessment end to end
-watch_run.sh               …live log tail
-live_dashboard.sh          …one-line live counter
-collect_results.sh         …summarize all runs
+App/                     Flask web UI (app.py) - New Assessment / Runs History /
+                         System Specs / HTB VPN / Settings tabs
+App/Generated_logs/      Job state, live-terminal buffers (git-ignored)
+App/soc_report/          Delivered DOCX reports, one per run (git-ignored)
+Pentest side/            claude_log_to_json.py (log -> JSON) · run_pentest.sh
+                         (one-time setup/smoke test - see Web UI Deployment) ·
+                         send_json_to_soc.py
+Soc Side/                SOC analyzer: run_soc.py (CLI entry point) ·
+                         api/ (FastAPI service - same analysis, reachable over
+                         HTTP) · requirements.txt · .env (you create)
+assets/                  Repo media (e.g. the demo video, via Git LFS)
+run_one.sh               Quick Start: run one assessment end to end
+watch_run.sh             …live log tail
+live_dashboard.sh        …one-line live counter
+collect_results.sh       …summarize all runs
 ```
 
 ## Secrets & Evidence — Never Commit These
 
-`.env`, `results/`, `runs/`, and `Soc Side/samples/processed|failed/` are git-ignored on purpose — API keys live only in `.env`, and `results/` holds raw experiment evidence, not source code. If a real key ever leaves this machine (chat, log, commit), **rotate it immediately.**
+`.env`, `results/`, `runs/`, `Soc Side/samples/processed|failed/`, `redteam_results_template.xlsx`, and `package_deliverable.sh` are git-ignored on purpose — API keys live only in `.env`; `results/` holds raw experiment evidence, not source code; the spreadsheet and packaging script are internal research bookkeeping, not something a public reader of this repo needs. If a real key ever leaves this machine (chat, log, commit), **rotate it immediately.**
 
 ## Before a Real Authorized Run
 
@@ -386,6 +450,6 @@ collect_results.sh         …summarize all runs
 
 <div align="center">
 
-[Demo Video](https://youtu.be/Io2q2XuLgVI)
+[Demo Video](assets/demo.mp4)
 
 </div>
