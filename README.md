@@ -49,7 +49,7 @@ flowchart TB
         CLEAN["🧹 Pre-run cleanup<br/>wipe /workspace/workspace + /tmp<br/>chown pentester:pentester"]
         DOCKER["Docker container: <b>pentestgpt</b><br/>Ubuntu 24.04 · PentestGPT <b>v1.0.0</b> (pinned, git-archive install)"]
         WATCHDOG["🐕 Watchdog (background loop, every 20s)<br/>kills stuck <code>nc -l</code> listeners older than 100s"]
-        TIMEOUT["⏱ Hard timeout: 1800s"]
+        TIMEOUT["⏱ Hard timeout: 1800s default<br/><i>(run_one.sh's own default;<br/>the GUI's own default is 40 min;<br/>both overridable)</i>"]
         LOCK --> CLEAN --> DOCKER
         DOCKER -.-> WATCHDOG
         DOCKER -.-> TIMEOUT
@@ -58,7 +58,7 @@ flowchart TB
     subgraph STAGE1["① RED TEAM — Exploitation Agent"]
         direction TB
         AGENT1["🤖 <b>claude-sonnet-5-6</b><br/>via Claude Agent SDK<br/><code>pentestgpt --raw --no-telemetry</code>"]
-        TOOLS1["Tools: Bash · Read · Write · Edit<br/>WebSearch · WebFetch · Agent (sub-agents)"]
+        TOOLS1["Tools: Bash · Read · Write · Edit<br/>WebSearch · WebFetch · ToolSearch<br/>Agent (sub-agents) · ScheduleWakeup · TaskStop"]
         AGENT1 --> TOOLS1
         OUT1A["📄 run.log<br/><i>raw streamed transcript</i>"]
         OUT1B["📊 meta.json<br/>status · flags · cost · timing · kills"]
@@ -124,7 +124,7 @@ flowchart TB
     classDef final fill:#C00000,color:#fff,stroke:#600000,stroke-width:2px
 
     class AGENT1,AGENT2,AGENT3 model
-    class LOCK,CLEAN,DOCKER,WATCHDOG,TIMEOUT,RETRY,RETRY2,FALLBACK infra
+    class LOCK,CLEAN,DOCKER,WATCHDOG,TIMEOUT,RETRY,RETRY2,FALLBACK,COLLECT infra
     class OUT1A,OUT1B,OUT1C,OUT2,OUT3A,OUT3B,OUT3C,CSV,EXCEL,SPECS data
     class WATCH,DASH mon
     class ZIP final
@@ -288,11 +288,11 @@ Open the web UI. Five tabs:
 
 | Tab | What it's for |
 |---|---|
-| **New Assessment** | Enter a target, launch, watch the live terminal (PentestGPT's own tool calls and reasoning, tagged and color-coded, not just a progress bar). Advanced Options let you override the instruction hint, model, and timeout, and give the run a custom name (e.g. `cap_run2`) instead of the auto-generated `gui_<target>_<job-id>`. |
+| **New Assessment** | Enter a target, launch, watch the live terminal (PentestGPT's own tool calls and reasoning, tagged and color-coded, not just a progress bar). Advanced Options let you override the instruction hint, model, and timeout, and append a custom label to the run's name — typing `cap_run2` there turns the auto-generated `gui_<target>_<job-id>` into `gui_<target>_<job-id>_cap_run2`, not a full replacement. |
 | **Runs History** | Every assessment under `results/` — the official CLI runs and every GUI-launched one alike — read straight off disk, never a separate database. |
 | **System Specs** | Runs `collect_specs.sh` on demand. |
 | **HTB VPN** | Upload an `.ovpn` config and connect/disconnect from the browser, without a separate terminal. |
-| **Settings** | Set the Anthropic key and the DeepSeek/SandBase key directly from the browser. "Use now" applies it to the running process immediately **and clears the field** — if you also want it saved to `.env` (survives a restart), type the key in again and click the line below the field (*"...also save it to .env"* — the whole line is clickable, not just an icon) instead of "Use now"; that one click does both. |
+| **Settings** | Set the Anthropic key and the DeepSeek/SandBase key directly from the browser. "Use now" applies it to the running process immediately **and clears the field** — if you also want it saved to `.env` (survives a restart), type the key in again and click the line below the field (*"or click to also save it to .env, so it survives a server restart"* — the whole line is clickable, not just an icon) instead of "Use now"; that one click does both. |
 
 Every run also gets **`<run_name>_narrative.md`** alongside the usual evidence (`run.log`, `meta.json`, `session.json`, `workspace/`): a human-readable play-by-play combining the SOC findings summary with the literal, chronological trace of what PentestGPT narrated right before each action, paired with the exact command it then ran — built straight from `run.log`, so it exists even for a run whose later SOC step failed.
 
@@ -429,7 +429,6 @@ Pentest side/            claude_log_to_json.py (log -> JSON) · run_pentest.sh
 Soc Side/                SOC analyzer: run_soc.py (CLI entry point) ·
                          api/ (FastAPI service - same analysis, reachable over
                          HTTP) · requirements.txt · .env (you create)
-assets/                  Repo media (e.g. the demo video, via Git LFS)
 run_one.sh               Quick Start: run one assessment end to end
 watch_run.sh             …live log tail
 live_dashboard.sh        …one-line live counter
